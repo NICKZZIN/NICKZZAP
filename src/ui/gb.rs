@@ -184,56 +184,20 @@ fn privacy_section(app: &App) -> Section {
         },
     );
 
-    let linked = app.is_linked();
     s.row(
         gettext(locale, "View-once compatible pairing (mobile mode)").into_owned(),
         gettext(
             locale,
-            "Registers as an Android phone so WhatsApp delivers live view-once media keys, via QR code or phone code. Choose the app your phone runs. Changing it after pairing requires unlinking and re-pairing.",
+            "Links safely as a standard desktop companion (QR code or phone code, personal WhatsApp or Business) and automatically upgrades the active login session so live view-once media keys arrive. Toggling takes effect immediately without unlinking.",
         )
         .into_owned(),
-        move |ui, app| {
+        |ui, app| {
             gb_switch(
                 ui,
                 app,
                 |g| g.view_once_android_pairing,
                 |g, v| g.view_once_android_pairing = v,
             );
-            if app.settings.gb.view_once_android_pairing {
-                ui.add_space(6.0);
-                let current = app.settings.gb.effective_view_once_pairing_profile();
-                egui::ComboBox::from_id_salt("gb-view-once-pairing-profile")
-                    .selected_text(gettext(app.locale, current.label()))
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for profile in crate::gb::ViewOncePairingProfile::ALL {
-                            let resp = ui
-                                .selectable_label(
-                                    current == profile,
-                                    gettext(app.locale, profile.label()),
-                                )
-                                .on_hover_text(gettext(app.locale, profile.hint()));
-                            if resp.clicked() && current != profile {
-                                app.settings.gb.set_view_once_pairing_profile(profile);
-                                app.actions.push(Action::GbSyncSettings);
-                            }
-                        }
-                    });
-            }
-            if linked {
-                ui.add_space(6.0);
-                if theme::soft_button(
-                    ui,
-                    &palette,
-                    Some(Icon::Smartphone),
-                    &gettext(app.locale, "Unlink to re-pair…"),
-                    false,
-                )
-                .clicked()
-                {
-                    app.actions.push(Action::ShowDialog(Dialog::ConfirmUnlink));
-                }
-            }
         },
     );
 

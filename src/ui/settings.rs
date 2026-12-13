@@ -1671,12 +1671,8 @@ fn app_icon_picker(ui: &mut egui::Ui, app: &mut App) {
                     }
                     if current == AppIconChoice::Custom {
                         ui.separator();
-                        let _ = theme_option(
-                            ui,
-                            &palette,
-                            &choice_label(AppIconChoice::Custom),
-                            true,
-                        );
+                        let _ =
+                            theme_option(ui, &palette, &choice_label(AppIconChoice::Custom), true);
                     }
                 });
             theme::reveal_focus(&response.response);
@@ -1714,7 +1710,9 @@ fn paint_preset_icon_thumb(
     rect: egui::Rect,
 ) {
     let ctx = ui.ctx();
-    let pixels = (rect.width() * ctx.pixels_per_point()).round().clamp(16.0, 64.0) as usize;
+    let pixels = (rect.width() * ctx.pixels_per_point())
+        .round()
+        .clamp(16.0, 64.0) as usize;
     let id = egui::Id::new(("app-icon-preset-thumb", choice as u8, pixels));
     let texture = match ctx.data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
         Some(texture) => texture,
@@ -1731,7 +1729,8 @@ fn paint_preset_icon_thumb(
         }
     };
     let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
-    ui.painter().image(texture.id(), rect, uv, egui::Color32::WHITE);
+    ui.painter()
+        .image(texture.id(), rect, uv, egui::Color32::WHITE);
 }
 
 /// The interface language menu.

@@ -12125,10 +12125,7 @@ impl App {
                 match crate::util::export_bundled_icons_dir(&self.dirs.config) {
                     Ok(dir) => {
                         if let Err(error) = open::that(&dir) {
-                            self.toast_error(format!(
-                                "Could not open {}: {error}",
-                                dir.display()
-                            ));
+                            self.toast_error(format!("Could not open {}: {error}", dir.display()));
                         }
                     }
                     Err(error) => {

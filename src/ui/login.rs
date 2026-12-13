@@ -119,12 +119,7 @@ pub(super) fn card(
                                 theme::mark(ui, logo.center(), 64.0);
                                 ui.add_space(4.0);
                                 theme::text(ui, "ZapFast Plus", theme::bold(28.0), palette.text);
-                                theme::text(
-                                    ui,
-                                    tagline,
-                                    theme::regular(14.5),
-                                    palette.secondary,
-                                );
+                                theme::text(ui, tagline, theme::regular(14.5), palette.secondary);
                                 ui.add_space(16.0);
                                 body(app, ui);
                             });
@@ -269,27 +264,11 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .on_hover_text(crate::i18n::gettext(
                     locale,
-                    "Registers as an Android phone so WhatsApp delivers live view-once media keys. Choose the app your phone runs.",
+                    "Links safely as a standard desktop companion (QR code or phone code, personal or Business) and upgrades the session automatically so live view-once media keys arrive.",
                 ));
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
-            }
-            if android_pairing {
-                let current = app.settings.gb.effective_view_once_pairing_profile();
-                ui.horizontal(|ui| {
-                    for profile in crate::gb::ViewOncePairingProfile::ALL {
-                        let text = crate::i18n::gettext(locale, profile.label());
-                        let label = egui::RichText::new(text).font(theme::regular(12.0));
-                        let resp = ui
-                            .selectable_label(current == profile, label)
-                            .on_hover_text(crate::i18n::gettext(locale, profile.hint()));
-                        if resp.clicked() && current != profile {
-                            app.settings.gb.set_view_once_pairing_profile(profile);
-                            app.actions.push(Action::GbSyncSettings);
-                        }
-                    }
-                });
             }
         }
     }

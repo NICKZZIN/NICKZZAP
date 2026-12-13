@@ -904,62 +904,68 @@ fn app_version() -> wa::device_props::AppVersion {
     }
 }
 
-/// Device properties sent during registration/pairing.
-/// Works alongside [`client_profile_for_pairing`]: when View-Once pairing
-/// compatibility is enabled, both profiles register as an Android phone
-/// (`os = "Android"`, `PlatformType::ANDROID_PHONE`, the real app version).
-fn device_props_override(
-    android_pairing: bool,
-    _profile: crate::gb::ViewOncePairingProfile,
-) -> DevicePropsOverride {
-    if !android_pairing {
-        return DevicePropsOverride::new()
-            .with_os(device_name())
-            .with_version(app_version())
-            .with_platform_type(wa::device_props::PlatformType::DESKTOP);
-    }
+/// Post-pair stabilization window before switching the login `ClientProfile`
+/// from standard Web (`Platform::WEB`) to Android (`Platform::ANDROID`) for
+/// live View-Once media delivery. Staying past WhatsApp's 30 s connection
+/// stability window (`STABLE_CONNECTION_RESET`) and waiting for initial sync
+/// avoids flipping platforms mid-pairing (Guarda H3).
+const POST_PAIR_VIEW_ONCE_UPGRADE_DELAY: Duration = Duration::from_secs(45);
+const POST_PAIR_VIEW_ONCE_RETRY_DELAY: Duration = Duration::from_secs(15);
 
+/// Device properties sent during registration/pairing.
+///
+/// Registration always announces a genuine desktop companion (`DESKTOP`,
+/// `os = device_name()`, `app_version()`): both personal WhatsApp and WhatsApp
+/// Business accept QR code and phone-number pairing reliably, and WhatsApp does
+/// not revoke the link with post-pair `401 device_removed`.
+fn device_props_override() -> DevicePropsOverride {
     DevicePropsOverride::new()
-        .with_os("Android")
+        .with_os(device_name())
         .with_version(app_version())
-        .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
+        .with_platform_type(wa::device_props::PlatformType::DESKTOP)
 }
 
-/// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
-/// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
-/// recorded at registration time, and the phone only links a companion whose
-/// platform matches its own app: `ANDROID` for personal WhatsApp, `SMB_ANDROID`
-/// for WhatsApp Business. Everything else stays the WhatsApp Web companion
-/// shape (`web_info = WEB_BROWSER`, default `os_version`, `passive_login =
-/// false`): a login without `web_info` is taken for a native Android client,
-/// and the server unlinks it right after pairing.
-fn client_profile_for_pairing(
-    android_pairing: bool,
-    profile: crate::gb::ViewOncePairingProfile,
-) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
-    use crate::gb::ViewOncePairingProfile as Profile;
+/// Builds the login `ClientProfile` for an already-linked session.
+///
+/// WhatsApp strips live View-Once `<enc>` media keys (`view_once_unavailable_fanout`)
+/// when the active login session presents `Platform::WEB`, and delivers them
+/// when an already-registered session logs in with `Platform::ANDROID` and no
+/// `web_info`. Uses a realistic Android 16 phone fingerprint (`Google Pixel 9`)
+/// instead of `Desktop` / `0.1.0`.
+fn view_once_login_profile(enabled: bool) -> whatsapp_rust::wacore::client_profile::ClientProfile {
     use whatsapp_rust::wacore::client_profile::ClientProfile;
 
-    if !android_pairing {
+    if !enabled {
+        return ClientProfile::web();
+    }
+    let mut out = ClientProfile::android("16");
+    out.manufacturer = "Google".to_owned();
+    out.device = "Pixel 9".to_owned();
+    out.include_web_info = false;
+    out.passive_login = false;
+    out
+}
+
+/// Selects the startup `ClientProfile` before `bot.spawn()`.
+///
+/// Enforces Guarda H3: while `store_unlinked` is `true` (fresh pairing and its
+/// immediate `515` post-pair reconnect), keep `None` (`ClientProfile::web()`)
+/// so registration and initial bootstrap complete as standard Web. Only an
+/// already-persisted linked session (`!store_unlinked`) starts directly with
+/// the Android View-Once login profile.
+fn client_profile_for_startup(
+    view_once_enabled: bool,
+    store_unlinked: bool,
+) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
+    if !view_once_enabled || store_unlinked {
         return None;
     }
-    let mut out = ClientProfile::web();
-    out.user_agent_platform = match profile {
-        Profile::Android => wa::client_payload::user_agent::Platform::ANDROID,
-        Profile::Business => wa::client_payload::user_agent::Platform::SMB_ANDROID,
-    };
-    out.include_web_info = true;
-    out.passive_login = false;
-    Some(out)
+    Some(view_once_login_profile(true))
 }
 
 /// Builds the QR payload displayed on the login screen, keeping the native
 /// camera deep-link prefix and genuine companion client type `,1`.
-fn format_pairing_qr(
-    code: &str,
-    _android_pairing: bool,
-    _profile: crate::gb::ViewOncePairingProfile,
-) -> String {
+fn format_pairing_qr(code: &str) -> String {
     format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{code}")
 }
 
@@ -1260,6 +1266,9 @@ pub async fn run(
         client: None,
         handle: None,
         pairing_raw_lease: None,
+        view_once_upgrade_pending: false,
+        view_once_login_active: false,
+        view_once_profile_generation: 0,
         status_publish_task: None,
         call: None,
         phone_only_calls: Vec::new(),
@@ -1580,6 +1589,10 @@ impl Worker {
                 generation,
                 restored,
             } => self.ghost_privacy_restored(generation, restored),
+            RuntimeEvent::ViewOnceUpgradeDue {
+                generation,
+                attempt,
+            } => self.handle_view_once_upgrade_due(generation, attempt),
         }
     }
 }
@@ -1857,6 +1870,8 @@ enum RuntimeEvent {
         generation: u64,
         restored: Vec<whatsapp_rust::wacore::iq::privacy::PrivacyCategory>,
     },
+    /// Post-pair stabilization delay elapsed; ready to switch login profile to Android.
+    ViewOnceUpgradeDue { generation: u64, attempt: u8 },
 }
 
 /// Renames an archive whose key is gone, with its SQLite side files, and
@@ -2103,6 +2118,13 @@ struct Worker {
     /// Raw-node forwarding lease held only while an unlinked session is pairing,
     /// dropped on first `Event::Connected` and in `stop_bot()` for zero runtime overhead.
     pairing_raw_lease: Option<whatsapp_rust::RawNodeLease>,
+    /// True when this bot started unlinked, so its first `Connected` schedules a
+    /// delayed background upgrade from Web pairing to Android View-Once login.
+    view_once_upgrade_pending: bool,
+    /// True while the active `Client` has the Android View-Once `ClientProfile` installed.
+    view_once_login_active: bool,
+    /// Invalidates stale post-pair View-Once upgrade timers across restarts and toggles.
+    view_once_profile_generation: u64,
     /// Active background Status publish task, aborted on `CancelStatusPublish` or `stop_bot`.
     status_publish_task: Option<tokio::task::JoinHandle<()>>,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
@@ -3937,10 +3959,7 @@ impl Worker {
         };
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
-            .with_device_props(device_props_override(
-                self.gb.view_once_android_pairing,
-                self.gb.view_once_pairing_profile,
-            ))
+            .with_device_props(device_props_override())
             .with_event_handler(UiEvents {
                 sender,
                 generation: self.privacy_generation,
@@ -3951,10 +3970,13 @@ impl Worker {
         match bot {
             Ok(bot) => {
                 let client = bot.client();
-                if let Some(profile) = client_profile_for_pairing(
-                    self.gb.view_once_android_pairing,
-                    self.gb.view_once_pairing_profile,
-                ) {
+                let store_unlinked = client.pn().is_none() && client.lid().is_none();
+                let unlinked = store_unlinked && self.me_pn.is_none() && self.me_lid.is_none();
+                self.view_once_profile_generation =
+                    self.view_once_profile_generation.wrapping_add(1);
+                if let Some(profile) =
+                    client_profile_for_startup(self.gb.view_once_android_pairing, store_unlinked)
+                {
                     log::info!(
                         "applying client profile for view-once compatibility (profile={}, web_info={}, passive_login={})",
                         self.gb.view_once_pairing_profile.log_name(),
@@ -3962,6 +3984,11 @@ impl Worker {
                         profile.passive_login
                     );
                     client.set_client_profile(profile).await;
+                    self.view_once_login_active = true;
+                    self.view_once_upgrade_pending = false;
+                } else {
+                    self.view_once_login_active = false;
+                    self.view_once_upgrade_pending = store_unlinked;
                 }
                 self.sync_call_intercept_rules();
                 self.call_interceptor = Some(client.add_stanza_interceptor(Arc::new(
@@ -3969,8 +3996,6 @@ impl Worker {
                         rules: Arc::clone(&self.call_intercept_rules),
                     },
                 )));
-                let store_unlinked = client.pn().is_none() && client.lid().is_none();
-                let unlinked = store_unlinked && self.me_pn.is_none() && self.me_lid.is_none();
                 self.pairing_raw_lease =
                     store_unlinked.then(|| client.acquire_raw_node_forwarding());
                 drop(client);
@@ -3992,13 +4017,93 @@ impl Worker {
         }
     }
 
-    fn remove_session_db_files(&self) {
+    /// Deletes `session.db` and its side files. On Windows a file another
+    /// handle still has open cannot be deleted, and a store that is slow to
+    /// release would leave the unlinked credentials behind: the next start
+    /// would log in with them and be refused (401) again and again. Retry
+    /// briefly until every file is gone.
+    async fn remove_session_db_files(&self) {
         let session = self.dirs.session_db();
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut path = session.clone().into_os_string();
-            path.push(suffix);
-            let _ = std::fs::remove_file(path);
+        for attempt in 0..20 {
+            let mut left = false;
+            for suffix in ["", "-wal", "-shm", "-journal"] {
+                let mut path = session.clone().into_os_string();
+                path.push(suffix);
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(_) => left = true,
+                }
+            }
+            if !left {
+                return;
+            }
+            if attempt == 19 {
+                log::warn!("link: could not delete the old session files");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
         }
+    }
+
+    /// Schedules a background transition from the Web pairing profile to the
+    /// Android View-Once login profile after a fresh pairing stabilizes.
+    fn schedule_view_once_upgrade(&mut self, delay: Duration, attempt: u8) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        if attempt == 0 {
+            self.view_once_profile_generation = self.view_once_profile_generation.wrapping_add(1);
+        }
+        let generation = self.view_once_profile_generation;
+        let sender = self.wa_sender.clone();
+        let shutdown = client.shutdown_signal();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown) => {}
+                _ = tokio::time::sleep(delay) => {
+                    let _ = sender.send(RuntimeEvent::ViewOnceUpgradeDue {
+                        generation,
+                        attempt,
+                    });
+                }
+            }
+        });
+    }
+
+    /// Applies the post-pair Android View-Once login profile once initial
+    /// history sync has settled, reconnecting seamlessly without dropping state.
+    fn handle_view_once_upgrade_due(&mut self, generation: u64, attempt: u8) {
+        if generation != self.view_once_profile_generation
+            || self.gb.dnd_mode
+            || !self.gb.view_once_android_pairing
+            || self.view_once_login_active
+            || self.me_pn.is_none()
+            || !matches!(self.status, LinkStatus::Connected)
+        {
+            return;
+        }
+        if self.syncing && attempt < 4 {
+            self.schedule_view_once_upgrade(POST_PAIR_VIEW_ONCE_RETRY_DELAY, attempt + 1);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.view_once_login_active = true;
+        log::info!(
+            "applying post-pair client profile upgrade for view-once compatibility (profile={})",
+            self.gb.view_once_pairing_profile.log_name()
+        );
+        let has_handle = self.handle.is_some();
+        let profile = view_once_login_profile(true);
+        tokio::spawn(async move {
+            client.set_client_profile(profile).await;
+            if has_handle {
+                client.reconnect_immediately().await;
+            }
+        });
     }
 
     /// Recomputes `CallInterceptRules` from `self.gb` and `self.lid_to_pn` so
@@ -4361,6 +4466,9 @@ impl Worker {
     async fn stop_bot(&mut self) {
         self.blocklist.invalidate();
         self.pairing_raw_lease = None;
+        self.view_once_upgrade_pending = false;
+        self.view_once_login_active = false;
+        self.view_once_profile_generation = self.view_once_profile_generation.wrapping_add(1);
         if let Some(task) = self.status_publish_task.take() {
             task.abort();
         }
@@ -5339,11 +5447,7 @@ impl Worker {
             }
             E::PairingQrCode(qr) => {
                 // The prefix lets the phone camera open WhatsApp at Linked devices.
-                self.qr = Some(format_pairing_qr(
-                    &qr.code,
-                    self.gb.view_once_android_pairing,
-                    self.gb.view_once_pairing_profile,
-                ));
+                self.qr = Some(format_pairing_qr(&qr.code));
                 let status = self.unlinked();
                 self.set_status(status);
             }
@@ -5410,7 +5514,7 @@ impl Worker {
                 self.set_status(status);
                 if self.me_pn.is_none() && self.me_lid.is_none() {
                     self.stop_bot().await;
-                    self.remove_session_db_files();
+                    self.remove_session_db_files().await;
                     if !self.gb.dnd_mode {
                         self.start_bot().await;
                     }
@@ -5424,6 +5528,12 @@ impl Worker {
                 };
                 self.remember_identity(pn, lid, name);
                 self.set_status(LinkStatus::Connected);
+                if std::mem::take(&mut self.view_once_upgrade_pending)
+                    && self.gb.view_once_android_pairing
+                    && !self.view_once_login_active
+                {
+                    self.schedule_view_once_upgrade(POST_PAIR_VIEW_ONCE_UPGRADE_DELAY, 0);
+                }
                 self.fetch_blocklist();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
@@ -5575,6 +5685,22 @@ impl Worker {
             }
             E::ConnectFailure(failure) => {
                 if !failure.reason.is_logged_out() {
+                    if self.view_once_login_active {
+                        self.view_once_login_active = false;
+                        self.view_once_profile_generation =
+                            self.view_once_profile_generation.wrapping_add(1);
+                        if let Some(client) = self.client.clone() {
+                            log::warn!(
+                                "view-once Android login failed ({:?}); falling back to standard Web profile",
+                                failure.reason
+                            );
+                            tokio::spawn(async move {
+                                client
+                                    .set_client_profile(view_once_login_profile(false))
+                                    .await;
+                            });
+                        }
+                    }
                     let detail = failure
                         .message
                         .as_ref()
@@ -6091,12 +6217,7 @@ impl Worker {
         self.pair_code = None;
         self.pairing_phone = None;
         self.set_syncing(false);
-        let session = self.dirs.session_db();
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut path = session.clone().into_os_string();
-            path.push(suffix);
-            let _ = std::fs::remove_file(path);
-        }
+        self.remove_session_db_files().await;
         let _ = std::fs::remove_dir_all(self.dirs.avatar_cache_dir());
         let _ = std::fs::remove_dir_all(self.dirs.media_cache_dir());
         self.emit(Event::Chats(Vec::new()));
@@ -10419,8 +10540,6 @@ impl Worker {
                     .map(|(chat, _)| chat.clone())
                     .collect();
                 let prev_android_pairing = self.gb.view_once_android_pairing;
-                let prev_android_business = self.gb.view_once_android_business;
-                let prev_pairing_profile = self.gb.view_once_pairing_profile;
                 let prev_dnd = self.gb.dnd_mode;
                 let prev_always_online = self.gb.effective_always_online();
                 self.gb = cfg;
@@ -10439,27 +10558,41 @@ impl Worker {
                     self.set_status(LinkStatus::PausedDnd);
                 } else if prev_dnd && !self.gb.dnd_mode {
                     self.start_bot().await;
-                }
-                let pairing_changed = prev_android_pairing != self.gb.view_once_android_pairing
-                    || (self.gb.view_once_android_pairing
-                        && (prev_pairing_profile != self.gb.view_once_pairing_profile
-                            || prev_android_business != self.gb.view_once_android_business));
-                if !self.gb.dnd_mode
-                    && pairing_changed
-                    && self.handle.is_some()
-                    && self.me_pn.is_none()
-                    && self.me_lid.is_none()
-                    && self
-                        .client
-                        .as_ref()
-                        .is_some_and(|client| client.pn().is_none() && client.lid().is_none())
+                } else if !self.gb.dnd_mode
+                    && prev_android_pairing != self.gb.view_once_android_pairing
                 {
-                    self.qr = None;
-                    self.pair_code = None;
-                    self.pairing_phone = None;
-                    self.stop_bot().await;
-                    self.remove_session_db_files();
-                    self.start_bot().await;
+                    self.view_once_profile_generation =
+                        self.view_once_profile_generation.wrapping_add(1);
+                    let linked = self.me_pn.is_some()
+                        || self.me_lid.is_some()
+                        || self
+                            .client
+                            .as_ref()
+                            .is_some_and(|c| c.pn().is_some() || c.lid().is_some());
+                    if linked {
+                        self.view_once_upgrade_pending = false;
+                        let enabled = self.gb.view_once_android_pairing;
+                        if self.view_once_login_active != enabled
+                            && let Some(client) = self.client.clone()
+                        {
+                            self.view_once_login_active = enabled;
+                            let has_handle = self.handle.is_some();
+                            let profile = view_once_login_profile(enabled);
+                            log::info!(
+                                "switching client profile for view-once compatibility (enabled={enabled})"
+                            );
+                            tokio::spawn(async move {
+                                client.set_client_profile(profile).await;
+                                if has_handle {
+                                    client.reconnect_immediately().await;
+                                }
+                            });
+                        }
+                    } else {
+                        // Unlinked sessions always pair as standard Web; remember
+                        // to upgrade after `Connected` if enabled.
+                        self.view_once_upgrade_pending = true;
+                    }
                 }
                 let now_passive = self.gb_passive_presence();
                 let now_always_online = self.gb.effective_always_online();
@@ -22407,209 +22540,168 @@ mod tests {
     }
 
     #[test]
-    fn view_once_device_props_override_covers_verified_pairing_profile() {
-        use crate::gb::ViewOncePairingProfile as Profile;
-
-        let desktop = device_props_override(false, Profile::Business);
-        assert_eq!(desktop.os.as_deref(), Some(device_name().as_str()));
+    fn view_once_device_props_override_always_uses_genuine_desktop_companion() {
+        let props = device_props_override();
+        assert_eq!(props.os.as_deref(), Some(device_name().as_str()));
         assert_eq!(
-            desktop.platform_type,
+            props.platform_type,
             Some(wa::device_props::PlatformType::DESKTOP)
         );
-        assert_eq!(desktop.version, Some(app_version()));
-        assert_eq!(desktop.require_full_sync, None);
-        assert!(desktop.history_sync_config.is_none());
-
-        // Both Android-phone profiles share the same DeviceProps.
-        for profile in Profile::ALL {
-            let props = device_props_override(true, profile);
-            assert_eq!(props.os.as_deref(), Some("Android"), "{profile:?}");
-            assert_eq!(
-                props.platform_type,
-                Some(wa::device_props::PlatformType::ANDROID_PHONE)
-            );
-            assert_eq!(props.version, Some(app_version()));
-            assert_eq!(props.require_full_sync, None);
-            assert!(props.history_sync_config.is_none());
-        }
+        assert_eq!(props.version, Some(app_version()));
+        assert_eq!(props.require_full_sync, None);
+        assert!(props.history_sync_config.is_none());
     }
 
     #[test]
-    fn view_once_client_profile_and_payloads_match_verified_smb_android() {
-        use crate::gb::ViewOncePairingProfile as Profile;
+    fn view_once_two_phase_web_pairing_and_android_login_payloads() {
         use whatsapp_rust::wacore::client_profile::{ClientProfile, WebSubPlatform};
         use whatsapp_rust::wacore::store::{Device, device::default_history_sync_config};
 
-        let web_defaults = ClientProfile::web();
-        for profile in Profile::ALL {
-            assert!(client_profile_for_pairing(false, profile).is_none());
+        // Guarda H3: unlinked sessions (`store_unlinked = true`) ALWAYS keep
+        // `ClientProfile::web()` (`None`) during QR/code pairing and initial 515.
+        assert!(client_profile_for_startup(false, true).is_none());
+        assert!(client_profile_for_startup(true, true).is_none());
+        assert!(client_profile_for_startup(false, false).is_none());
+
+        // Phase 1: Registration payload (even with View-Once enabled) is 100%
+        // standard WhatsApp Web + DESKTOP DeviceProps.
+        let mut reg_device = Device::new();
+        reg_device.set_device_props(device_props_override());
+        if let Some(cp) = client_profile_for_startup(true, true) {
+            reg_device.set_client_profile(cp);
         }
-
-        let build_device = |android_pairing: bool, profile: Profile, logged_in: bool| {
-            let mut device = Device::new();
-            device.set_device_props(device_props_override(android_pairing, profile));
-            if let Some(cp) = client_profile_for_pairing(android_pairing, profile) {
-                device.set_client_profile(cp);
-            }
-            if logged_in {
-                device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
-            }
-            device
-        };
-
-        let decode_props = |payload: &wa::ClientPayload| {
-            let bytes = payload
-                .device_pairing_data
-                .as_option()
-                .and_then(|reg| reg.device_props.as_deref())
-                .expect("registration device_props bytes");
-            wa::DeviceProps::decode_from_slice(bytes).expect("valid DeviceProps")
-        };
-
-        // 0. Default desktop/web registration + login payloads
-        let web_reg = build_device(false, Profile::Business, false).get_client_payload();
+        let reg_payload = reg_device.get_client_payload();
         assert_eq!(
-            web_reg.user_agent.as_option().and_then(|ua| ua.platform),
-            Some(wa::client_payload::user_agent::Platform::WEB)
-        );
-        assert_eq!(
-            web_reg
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
-        assert_eq!(
-            decode_props(&web_reg).platform_type,
-            Some(wa::device_props::PlatformType::DESKTOP)
-        );
-        let web_login = build_device(false, Profile::Business, true).get_client_payload();
-        assert_eq!(web_login.passive, Some(false));
-
-        // 1. WhatsApp Business: SMB_ANDROID with web_info.
-        let biz_cp = client_profile_for_pairing(true, Profile::Business).expect("biz profile");
-        assert_eq!(
-            biz_cp.user_agent_platform,
-            wa::client_payload::user_agent::Platform::SMB_ANDROID
-        );
-        assert!(biz_cp.include_web_info);
-        assert_eq!(biz_cp.web_sub_platform, WebSubPlatform::WEB_BROWSER);
-        assert_eq!(biz_cp.device, web_defaults.device);
-        assert_eq!(biz_cp.os_version, web_defaults.os_version);
-        assert!(!biz_cp.passive_login);
-
-        let mut baseline_device = build_device(true, Profile::Business, false);
-        let mut new_device = baseline_device.clone();
-        let mut baseline_cp = ClientProfile::web();
-        baseline_cp.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
-        baseline_cp.include_web_info = true;
-        baseline_cp.phone_id = Some("00000000-0000-4000-8000-000000000000".into());
-        baseline_device.set_device_props(
-            DevicePropsOverride::new()
-                .with_os("Android")
-                .with_version(app_version())
-                .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
-        );
-        baseline_device.set_client_profile(baseline_cp);
-
-        let mut actual_cp = biz_cp;
-        actual_cp.phone_id = Some("00000000-0000-4000-8000-000000000000".into());
-        new_device.set_client_profile(actual_cp);
-
-        let biz_reg_bytes = new_device.get_client_payload().encode_to_vec();
-        let baseline_reg_bytes = baseline_device.get_client_payload().encode_to_vec();
-        assert_eq!(
-            biz_reg_bytes, baseline_reg_bytes,
-            "Business registration payload must stay byte-for-byte identical"
-        );
-        let biz_props = decode_props(&new_device.get_client_payload());
-        assert_eq!(biz_props.os.as_deref(), Some("Android"));
-        assert_eq!(biz_props.version.as_option(), Some(&app_version()));
-        assert_eq!(
-            biz_props.platform_type,
-            Some(wa::device_props::PlatformType::ANDROID_PHONE)
-        );
-        assert_eq!(biz_props.require_full_sync, Some(false));
-        assert_eq!(
-            biz_props.history_sync_config.as_option(),
-            Some(&default_history_sync_config())
-        );
-
-        baseline_device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
-        new_device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
-        assert_eq!(
-            new_device.get_client_payload().encode_to_vec(),
-            baseline_device.get_client_payload().encode_to_vec(),
-            "Business login payload must stay byte-for-byte identical"
-        );
-        assert_eq!(new_device.get_client_payload().passive, Some(false));
-
-        // 2. Personal WhatsApp: the Business shape with only the platform changed.
-        let android_cp =
-            client_profile_for_pairing(true, Profile::Android).expect("android profile");
-        assert_eq!(
-            android_cp.user_agent_platform,
-            wa::client_payload::user_agent::Platform::ANDROID
-        );
-        assert!(android_cp.include_web_info);
-        assert_eq!(android_cp.web_sub_platform, WebSubPlatform::WEB_BROWSER);
-        assert_eq!(android_cp.device, web_defaults.device);
-        assert_eq!(android_cp.os_version, web_defaults.os_version);
-        assert!(!android_cp.passive_login);
-        assert!(android_cp.phone_id.is_none());
-
-        let android_reg = build_device(true, Profile::Android, false).get_client_payload();
-        assert_eq!(
-            android_reg.user_agent.as_option().and_then(|ua| ua.platform),
-            Some(wa::client_payload::user_agent::Platform::ANDROID)
-        );
-        assert_eq!(
-            android_reg
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
-        let android_props = decode_props(&android_reg);
-        assert_eq!(android_props.os.as_deref(), Some("Android"));
-        assert_eq!(
-            android_props.platform_type,
-            Some(wa::device_props::PlatformType::ANDROID_PHONE)
-        );
-        assert_eq!(android_props.require_full_sync, Some(false));
-        let android_login = build_device(true, Profile::Android, true).get_client_payload();
-        assert_eq!(
-            android_login
+            reg_payload
                 .user_agent
                 .as_option()
                 .and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::WEB)
+        );
+        assert_eq!(
+            reg_payload
+                .user_agent
+                .as_option()
+                .and_then(|ua| ua.device.as_deref()),
+            Some("Desktop")
+        );
+        assert_eq!(
+            reg_payload
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
+        let reg_props_bytes = reg_payload
+            .device_pairing_data
+            .as_option()
+            .and_then(|reg| reg.device_props.as_deref())
+            .expect("registration device_props bytes");
+        let reg_props = wa::DeviceProps::decode_from_slice(reg_props_bytes).expect("DeviceProps");
+        assert_eq!(reg_props.os.as_deref(), Some(device_name().as_str()));
+        assert_eq!(
+            reg_props.platform_type,
+            Some(wa::device_props::PlatformType::DESKTOP)
+        );
+        assert_eq!(reg_props.require_full_sync, Some(false));
+        assert_eq!(
+            reg_props.history_sync_config.as_option(),
+            Some(&default_history_sync_config())
+        );
+
+        // Phase 2: Once already linked (`store_unlinked = false`), login payload
+        // uses Android 16 (`Google Pixel 9`) without `web_info` or `device_pairing_data`.
+        let login_cp =
+            client_profile_for_startup(true, false).expect("linked session gets Android profile");
+        assert_eq!(
+            login_cp.user_agent_platform,
+            wa::client_payload::user_agent::Platform::ANDROID
+        );
+        assert_eq!(login_cp.manufacturer, "Google");
+        assert_eq!(login_cp.device, "Pixel 9");
+        assert_eq!(login_cp.os_version, "16");
+        assert!(!login_cp.include_web_info);
+        assert!(!login_cp.passive_login);
+        assert!(login_cp.phone_id.is_none());
+
+        let mut login_device = reg_device;
+        login_device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
+        login_device.set_client_profile(login_cp);
+        let login_payload = login_device.get_client_payload();
+        let ua = login_payload.user_agent.as_option().expect("user_agent");
+        assert_eq!(
+            ua.platform,
             Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
-        assert!(android_login.web_info.is_set());
-        assert_eq!(android_login.passive, Some(false));
+        assert_eq!(ua.manufacturer.as_deref(), Some("Google"));
+        assert_eq!(ua.device.as_deref(), Some("Pixel 9"));
+        assert_eq!(ua.os_version.as_deref(), Some("16"));
+        assert_eq!(ua.os_build_number.as_deref(), Some("16"));
+        assert!(ua.phone_id.is_none());
+        assert!(
+            login_payload.web_info.is_unset(),
+            "Android login payload must omit web_info so live View-Once keys arrive"
+        );
+        assert!(login_payload.device_pairing_data.is_unset());
+        assert_eq!(login_payload.passive, Some(false));
+
+        // Fallback / disabled profile restores exact `ClientProfile::web()` defaults.
+        let web_fallback = view_once_login_profile(false);
+        let web_default = ClientProfile::web();
+        assert_eq!(
+            web_fallback.user_agent_platform,
+            web_default.user_agent_platform
+        );
+        assert_eq!(web_fallback.include_web_info, web_default.include_web_info);
+        assert_eq!(web_fallback.device, web_default.device);
+        assert_eq!(web_fallback.os_version, web_default.os_version);
+    }
+
+    #[tokio::test]
+    async fn view_once_post_pair_upgrade_waits_for_sync_and_respects_generation() {
+        let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
+        let directory = tempfile::tempdir().unwrap();
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        let bot = Bot::builder().with_backend(store).build().await.unwrap();
+        worker.client = Some(bot.client());
+        worker.gb.view_once_android_pairing = true;
+        worker.view_once_profile_generation = 7;
+
+        // Stale generation is ignored.
+        worker.handle_view_once_upgrade_due(6, 0);
+        assert!(!worker.view_once_login_active);
+
+        // Active initial HistorySync defers upgrade rather than interrupting sync.
+        worker.syncing = true;
+        worker.handle_view_once_upgrade_due(7, 0);
+        assert!(!worker.view_once_login_active);
+
+        // Once syncing finishes, the scheduled upgrade activates the Android login profile.
+        worker.syncing = false;
+        worker.handle_view_once_upgrade_due(7, 1);
+        assert!(worker.view_once_login_active);
     }
 
     #[tokio::test]
     async fn view_once_qr_preserves_genuine_client_type_one() {
-        use crate::gb::ViewOncePairingProfile as Profile;
-
         let simple_qr = "ref,noise,identity,adv,1";
         let comma_ref_qr = "2@partA,partB,noise,identity,adv,1";
 
-        for enabled in [false, true] {
-            assert_eq!(
-                format_pairing_qr(simple_qr, enabled, Profile::Business),
-                "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1"
-            );
-            assert_eq!(
-                format_pairing_qr(comma_ref_qr, enabled, Profile::Business),
-                "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1"
-            );
-        }
+        assert_eq!(
+            format_pairing_qr(simple_qr),
+            "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1"
+        );
+        assert_eq!(
+            format_pairing_qr(comma_ref_qr),
+            "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1"
+        );
 
         let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
         worker.gb.view_once_android_pairing = true;
-        worker.gb.view_once_pairing_profile = Profile::Business;
         let qr = wa_events::PairingQrCode::builder()
             .code(comma_ref_qr.into())
             .timeout(std::time::Duration::from_secs(20))
@@ -25583,6 +25675,9 @@ mod receipt_tests {
             client: None,
             handle: None,
             pairing_raw_lease: None,
+            view_once_upgrade_pending: false,
+            view_once_login_active: false,
+            view_once_profile_generation: 0,
             status_publish_task: None,
             call: None,
             phone_only_calls: Vec::new(),

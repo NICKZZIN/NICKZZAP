@@ -9390,7 +9390,7 @@ fn content(
                         {
                             theme::text(
                                 ui,
-                                "Para receber mídias de visualização única ao vivo no PC, ative o modo Android em Configurações > GB e refaça o pareamento.",
+                                "Para receber mídias de visualização única ao vivo no PC, ative a compatibilidade em Configurações > GB.",
                                 theme::regular(11.5),
                                 palette.dim,
                             );

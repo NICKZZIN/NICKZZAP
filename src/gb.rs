@@ -142,46 +142,32 @@ pub struct StatusEntry {
 
 /// Companion pairing identity used when View-Once compatibility mode is enabled.
 ///
-/// The phone refuses a companion whose platform does not match its own app:
-/// personal WhatsApp rejects `SMB_ANDROID` ("Can't link to WhatsApp Business"),
-/// and WhatsApp Business rejects plain `ANDROID`. Both profiles keep the
-/// WhatsApp Web companion shape (`web_info = WEB_BROWSER`, `passive = false`,
-/// no rotating `phone_id`, real app version, library-derived QR client type
-/// `,1`) and differ only in the user-agent platform.
+/// Unified View-Once companion login profile.
+///
+/// Pairing always registers as a standard WhatsApp Web desktop companion
+/// (`Platform::WEB`), accepted by both personal WhatsApp and WhatsApp Business
+/// via QR code or phone code without post-pair `401 device_removed` revocations.
+/// Once linked and settled, login handshakes switch to [`Self::Android`] so
+/// WhatsApp delivers live View-Once `<enc>` media keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewOncePairingProfile {
-    /// Personal WhatsApp on Android (`Platform::ANDROID`, `web_info = WEB_BROWSER`,
-    /// `passive_login = false`, `DeviceProps(os="Android", app_version, ANDROID_PHONE)`).
+    /// Android 16 login profile (`Platform::ANDROID`, `include_web_info = false`,
+    /// `passive_login = false`). Deserializes all legacy profile names cleanly.
     #[default]
-    #[serde(alias = "android_baileys", alias = "android_web", alias = "ios")]
+    #[serde(
+        alias = "business",
+        alias = "android_baileys",
+        alias = "android_web",
+        alias = "ios"
+    )]
     Android,
-    /// WhatsApp Business on Android (`Platform::SMB_ANDROID`, `web_info = WEB_BROWSER`,
-    /// `passive_login = false`, same `DeviceProps`). Only a Business phone accepts it.
-    Business,
 }
 
 impl ViewOncePairingProfile {
-    pub const ALL: [Self; 2] = [Self::Android, Self::Business];
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            Self::Android => "WhatsApp (personal)",
-            Self::Business => "WhatsApp Business",
-        }
-    }
-
     pub const fn log_name(self) -> &'static str {
         match self {
             Self::Android => "android",
-            Self::Business => "business",
-        }
-    }
-
-    pub const fn hint(self) -> &'static str {
-        match self {
-            Self::Android => "Use when the phone runs the regular WhatsApp app.",
-            Self::Business => "Use only when the phone runs the WhatsApp Business app.",
         }
     }
 }
@@ -1084,18 +1070,15 @@ impl Default for GbSettings {
 }
 
 impl GbSettings {
-    /// Resolves the active View-Once pairing profile. Only an explicit choice
-    /// selects Business: the legacy `view_once_android_business` flag was saved
-    /// as `true` by default in some builds, and a personal phone refuses a
-    /// Business companion outright.
+    /// Resolves the active View-Once login profile.
     pub fn effective_view_once_pairing_profile(&self) -> ViewOncePairingProfile {
         self.view_once_pairing_profile.unwrap_or_default()
     }
 
-    /// Updates the View-Once pairing profile and keeps the legacy business flag in sync.
+    /// Updates the View-Once login profile and clears the legacy business flag.
     pub fn set_view_once_pairing_profile(&mut self, profile: ViewOncePairingProfile) {
         self.view_once_pairing_profile = Some(profile);
-        self.view_once_android_business = profile == ViewOncePairingProfile::Business;
+        self.view_once_android_business = false;
     }
 
     /// Clamped inline video size ceiling in MiB (`16..=100`).
@@ -1299,8 +1282,7 @@ impl GbSettings {
             send_images_hd: self.send_images_hd,
             preserve_view_once: self.preserve_view_once,
             view_once_android_pairing: self.view_once_android_pairing,
-            view_once_android_business: view_once_pairing_profile
-                == ViewOncePairingProfile::Business,
+            view_once_android_business: false,
             view_once_pairing_profile,
             chat_privacy: self.chat_privacy.clone(),
             blocked_callers: self.blocked_callers.clone(),
@@ -2219,14 +2201,14 @@ mod tests {
 
         settings.preserve_view_once = false;
         settings.view_once_android_pairing = false;
-        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Business);
+        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Android);
         let cfg = settings.worker_config();
         assert!(!cfg.preserve_view_once);
         assert!(!cfg.view_once_android_pairing);
-        assert!(cfg.view_once_android_business);
+        assert!(!cfg.view_once_android_business);
         assert_eq!(
             cfg.view_once_pairing_profile,
-            ViewOncePairingProfile::Business
+            ViewOncePairingProfile::Android
         );
 
         // Older settings.json without the new fields deserializes cleanly via #[serde(default)].
@@ -2241,11 +2223,12 @@ mod tests {
     }
 
     #[test]
-    fn view_once_legacy_profiles_migrate_to_personal_android_profile() {
+    fn view_once_legacy_profiles_migrate_to_unified_android_profile() {
         for raw in [
             r#"{"view_once_android_pairing": true, "view_once_android_business": true}"#,
             r#"{"view_once_android_pairing": true, "view_once_android_business": false}"#,
             r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "android"}"#,
+            r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "business"}"#,
             r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "android_web"}"#,
             r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "ios"}"#,
             r#"{"view_once_pairing_profile": "android_baileys"}"#,
@@ -2265,14 +2248,6 @@ mod tests {
                 ViewOncePairingProfile::Android
             );
         }
-
-        let business: GbSettings =
-            serde_json::from_str(r#"{"view_once_pairing_profile": "business"}"#).unwrap();
-        assert_eq!(
-            business.effective_view_once_pairing_profile(),
-            ViewOncePairingProfile::Business
-        );
-        assert!(business.worker_config().view_once_android_business);
     }
 
     #[test]
