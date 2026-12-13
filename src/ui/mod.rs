@@ -679,16 +679,31 @@ fn banner(app: &mut App, ui: &mut egui::Ui) {
                             {
                                 app.actions.push(Action::ShowUpdate);
                             }
-                        } else if theme::soft_button(
-                            ui,
-                            &palette,
-                            Some(Icon::Refresh),
-                            &crate::i18n::gettext(app.locale, "Retry"),
-                            false,
-                        )
-                        .clicked()
-                        {
-                            app.actions.push(Action::Reconnect);
+                        } else {
+                            if theme::soft_button(
+                                ui,
+                                &palette,
+                                Some(Icon::Refresh),
+                                &crate::i18n::gettext(app.locale, "Retry"),
+                                false,
+                            )
+                            .clicked()
+                            {
+                                app.actions.push(Action::Reconnect);
+                            }
+                            if app.chats.is_empty()
+                                && theme::soft_button(
+                                    ui,
+                                    &palette,
+                                    Some(Icon::Smartphone),
+                                    &crate::i18n::gettext(app.locale, "Unlink"),
+                                    false,
+                                )
+                                .clicked()
+                            {
+                                app.actions
+                                    .push(Action::ShowDialog(crate::model::Dialog::ConfirmUnlink));
+                            }
                         }
                     });
                 }

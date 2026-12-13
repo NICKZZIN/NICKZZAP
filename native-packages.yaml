@@ -25,9 +25,9 @@ libraries:
     rpm: libstdc++.so.6()(64bit)
 nfpm:
   name: zapfast
-  maintainer: Lucas Apolinario <lucasapolinarioo@users.noreply.github.com>
-  homepage: https://github.com/lucasapolinarioo/zapfast-plus
-  description: ZapFast Plus native WhatsApp client with privacy features and AMOLED Crimson theme
+  maintainer: NICKZZIN <NICKZZIN@users.noreply.github.com>
+  homepage: https://github.com/NICKZZIN/NICKZZAP
+  description: Native WhatsApp client for Windows and Linux with privacy features and Amoled Purple theme
   license: MIT
   provides: [fastsapp]
   conflicts: [fastsapp]
@@ -51,6 +51,34 @@ nfpm:
       mode: 420
   - src: "@PAYLOAD@/zapfast-v@VERSION@-@TARGET@/packaging/icons/zapfast.svg"
     dst: "/usr/share/icons/hicolor/scalable/apps/zapfast.svg"
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-purple.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-purple.png
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-classic.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-classic.png
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-flat.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-flat.png
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-circle.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-circle.png
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-solid.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-solid.png
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-outline.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-outline.png
+    file_info:
+      mode: 420
+  - src: packaging/icons/presets/whatsapp-cyan.png
+    dst: /usr/share/icons/hicolor/512x512/apps/zapfast-cyan.png
     file_info:
       mode: 420
   - src: contrib/omarchy/zapfast.json.tpl
@@ -110,16 +138,6 @@ windows:
     description: ZapFast
     publisher: PlentyLabs UG (haftungsbeschränkt) & Co. KG
 targets:
-  macos-universal:
-    platform: macos
-    arch: universal
-    formats: [dmg]
-    input:
-      kind: directory
-      local: dist/macos-input
-    native:
-      command: [ruby, packaging/macos/dmg.rb, '@PAYLOAD@', '@PACKAGE@']
-      output: 'zapfast-@TAG@-macos-universal.dmg'
   windows-amd64:
     platform: windows
     arch: amd64
@@ -165,7 +183,7 @@ targets:
       local: dist/zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
       release_asset: zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
 release:
-  repository: lucasapolinarioo/zapfast-plus
+  repository: NICKZZIN/NICKZZAP
   checksums: checksums.txt
   prereleases: true
 assets:
@@ -175,16 +193,12 @@ assets:
   ARM64:
     file: zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
     local: dist/zapfast-v@VERSION@-aarch64-unknown-linux-gnu.tar.gz
-  MACOS:
-    file: zapfast-v@VERSION@-macos-universal.dmg
-    local: dist/zapfast-v@VERSION@-macos-universal.dmg
   SOURCE:
     file: zapfast-@VERSION@.tar.gz
-    url: https://github.com/lucasapolinarioo/zapfast-plus/archive/refs/tags/v@VERSION@.tar.gz
+    url: https://github.com/NICKZZIN/NICKZZAP/archive/refs/tags/v@VERSION@.tar.gz
     checksummed: false
     local: dist/zapfast-@VERSION@.tar.gz
 templates:
-  homebrew/zapfast.rb: packaging/homebrew/zapfast.rb.in
   arch/zapfast/PKGBUILD: packaging/arch/zapfast/PKGBUILD.in
   arch/zapfast/zapfast.install: packaging/arch/zapfast.install
   arch/zapfast-bin/PKGBUILD: packaging/arch/zapfast-bin/PKGBUILD.in
@@ -192,16 +206,6 @@ templates:
   arch/zapfast-git/PKGBUILD: packaging/arch/zapfast-git/PKGBUILD.in
   arch/zapfast-git/zapfast-git.install: packaging/arch/zapfast.install
 repositories:
-  homebrew:
-    url: https://github.com/crmne/homebrew-tap.git
-    push_url: https://github.com/crmne/homebrew-tap.git
-    branch: main
-    package_path: Casks
-    files:
-      homebrew/zapfast.rb: Casks/zapfast.rb
-    version_file: Casks/zapfast.rb
-    version_pattern: 'version "([^"]+)"'
-    publish: push
   aur-source:
     group: aur
     url: https://aur.archlinux.org/zapfast.git

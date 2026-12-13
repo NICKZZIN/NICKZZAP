@@ -68,7 +68,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 }
                 Dialog::ConfirmRemoveStickerPack { .. } => 380.0,
                 Dialog::StickerPack => 420.0,
-                Dialog::StickerMaker => 500.0,
+                Dialog::StickerMaker => {
+                    500.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(260.0))
+                }
                 Dialog::Forward { .. } => {
                     let width = ui.ctx().content_rect().width();
                     (width * 0.6)
@@ -1574,10 +1576,27 @@ const MAKER_VIEW: f32 = 300.0;
 /// preview it live, and add it directly to the user's WhatsApp favorites.
 fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     use crate::i18n::gettext;
+    let locale = app.locale;
+    title(ui, app, &gettext(locale, "Create sticker"));
+
+    let max_scroll_height = (ui.ctx().content_rect().height() - 140.0).max(180.0);
+    egui::ScrollArea::vertical()
+        .id_salt("sticker-maker-scroll")
+        .max_height(max_scroll_height)
+        .auto_shrink([false, true])
+        .drag_to_scroll(false)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+        .show(ui, |ui| {
+            super::login::apply_keyboard_scroll(ui, max_scroll_height);
+            sticker_maker_body(app, ui);
+        });
+}
+
+fn sticker_maker_body(app: &mut App, ui: &mut egui::Ui) {
+    use crate::i18n::gettext;
     use crate::model::StickerSourceKind;
     let locale = app.locale;
     let palette = app.palette;
-    title(ui, app, &gettext(locale, "Create sticker"));
 
     // Mode / file-picker bar always accessible at the top.
     let active_kind = app.sticker_draft.as_ref().map(|d| d.kind);

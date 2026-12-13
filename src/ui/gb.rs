@@ -185,10 +185,13 @@ fn privacy_section(app: &App) -> Section {
     );
 
     let linked = app.is_linked();
-    let android_pairing_on = app.settings.gb.view_once_android_pairing;
     s.row(
         gettext(locale, "View-once compatible pairing (mobile mode)").into_owned(),
-        gettext(locale, "Sets a mobile profile (Android, iOS, or Business) during registration so WhatsApp delivers live view-once media keys. Requires unlinking and scanning the QR code again.").into_owned(),
+        gettext(
+            locale,
+            "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably via QR code or phone code. Changing it after pairing requires unlinking and re-pairing.",
+        )
+        .into_owned(),
         move |ui, app| {
             gb_switch(
                 ui,
@@ -212,30 +215,6 @@ fn privacy_section(app: &App) -> Section {
             }
         },
     );
-
-    if android_pairing_on {
-        s.row(
-            gettext(locale, "Pairing profile (view-once)").into_owned(),
-            gettext(locale, "Choose the registration profile used when generating a new QR code. Changing it after pairing requires unlinking and re-pairing.").into_owned(),
-            move |ui, app| {
-                let current = app.settings.gb.effective_view_once_pairing_profile();
-                egui::ComboBox::from_id_salt("gb-view-once-pairing-profile")
-                    .selected_text(current.label())
-                    .width(180.0)
-                    .show_ui(ui, |ui| {
-                        for profile in crate::gb::ViewOncePairingProfile::ALL {
-                            let resp = ui
-                                .selectable_label(current == profile, profile.label())
-                                .on_hover_text(gettext(locale, profile.hint()));
-                            if resp.clicked() && current != profile {
-                                app.settings.gb.set_view_once_pairing_profile(profile);
-                                app.actions.push(Action::GbSyncSettings);
-                            }
-                        }
-                    });
-            },
-        );
-    }
 
     // #7 Visualizar status anonimamente
     s.row(

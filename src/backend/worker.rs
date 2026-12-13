@@ -904,27 +904,14 @@ fn app_version() -> wa::device_props::AppVersion {
     }
 }
 
-/// Baileys / `@neoxr/baileys` companion `DeviceProps.version` (`10.15.7`).
-fn baileys_app_version() -> wa::device_props::AppVersion {
-    let mut proto = wa::device_props::AppVersion::default();
-    proto.primary = Some(10);
-    proto.secondary = Some(15);
-    proto.tertiary = Some(7);
-    proto
-}
-
 /// Device properties sent during registration/pairing.
-/// Works alongside [`client_profile_for_pairing`]: selects the exact `DeviceProps`
-/// shape for each [`crate::gb::ViewOncePairingProfile`] when View-Once pairing
-/// compatibility is enabled, keeping `Business` byte-for-byte identical to the
-/// verified `SMB_ANDROID` flow.
+/// Works alongside [`client_profile_for_pairing`]: when View-Once pairing
+/// compatibility is enabled, uses the verified active companion `SMB_ANDROID`
+/// profile (`os = "Android"`, `PlatformType::ANDROID_PHONE`).
 fn device_props_override(
     android_pairing: bool,
-    profile: crate::gb::ViewOncePairingProfile,
+    _profile: crate::gb::ViewOncePairingProfile,
 ) -> DevicePropsOverride {
-    use crate::gb::ViewOncePairingProfile as Profile;
-    use whatsapp_rust::wacore::store::device::default_history_sync_config;
-
     if !android_pairing {
         return DevicePropsOverride::new()
             .with_os(device_name())
@@ -932,97 +919,41 @@ fn device_props_override(
             .with_platform_type(wa::device_props::PlatformType::DESKTOP);
     }
 
-    match profile {
-        Profile::AndroidBaileys => {
-            let mut history = default_history_sync_config();
-            history.storage_quota_mb = Some(10240);
-            history.support_call_log_history = Some(false);
-            history.support_group_history = Some(false);
-            history.support_manus_history = None;
-            history.support_hatch_history = None;
-            DevicePropsOverride::new()
-                .with_os("13")
-                .with_version(baileys_app_version())
-                .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
-                .with_require_full_sync(true)
-                .with_history_sync_config(history)
-        }
-        Profile::AndroidWeb | Profile::Ios => {
-            let mut history = default_history_sync_config();
-            history.storage_quota_mb = Some(10240);
-            DevicePropsOverride::new()
-                .with_os("Mac OS")
-                .with_version(baileys_app_version())
-                .with_platform_type(wa::device_props::PlatformType::CHROME)
-                .with_require_full_sync(true)
-                .with_history_sync_config(history)
-        }
-        Profile::Business => DevicePropsOverride::new()
-            .with_os("Android")
-            .with_version(app_version())
-            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
-    }
+    DevicePropsOverride::new()
+        .with_os("Android")
+        .with_version(app_version())
+        .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
 }
 
 /// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
 /// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
-/// recorded at registration time.
+/// recorded at registration time. Uses the verified active `SMB_ANDROID` companion
+/// profile (`include_web_info = true`, `passive_login = false`) so both QR and
+/// phone-code pairing connect stably and sync chats immediately.
 fn client_profile_for_pairing(
     android_pairing: bool,
-    profile: crate::gb::ViewOncePairingProfile,
+    _profile: crate::gb::ViewOncePairingProfile,
 ) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
-    use crate::gb::ViewOncePairingProfile as Profile;
     use whatsapp_rust::wacore::client_profile::ClientProfile;
 
     if !android_pairing {
         return None;
     }
     let mut out = ClientProfile::web();
-    match profile {
-        Profile::AndroidBaileys => {
-            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
-            out.os_version = "0.1".to_owned();
-            out.include_web_info = false;
-            out.passive_login = true;
-        }
-        Profile::AndroidWeb => {
-            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
-            out.include_web_info = true;
-            out.passive_login = true;
-        }
-        Profile::Ios => {
-            out.user_agent_platform = wa::client_payload::user_agent::Platform::IOS;
-            out.include_web_info = true;
-            out.passive_login = true;
-        }
-        Profile::Business => {
-            out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
-            out.include_web_info = true;
-            out.passive_login = false;
-        }
-    }
+    out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
+    out.include_web_info = true;
+    out.passive_login = false;
     Some(out)
 }
 
-/// Builds the QR payload displayed on the login screen.
-/// Keeps the native camera deep-link prefix and rewrites the trailing `,1`
-/// companion client type to `,9` (`OTHER_WEB_CLIENT`) when the `AndroidBaileys`
-/// profile is active, matching Baileys `Browsers.android('13')`.
+/// Builds the QR payload displayed on the login screen, keeping the native
+/// camera deep-link prefix and genuine companion client type `,1`.
 fn format_pairing_qr(
     code: &str,
-    android_pairing: bool,
-    profile: crate::gb::ViewOncePairingProfile,
+    _android_pairing: bool,
+    _profile: crate::gb::ViewOncePairingProfile,
 ) -> String {
-    let rewritten = if android_pairing
-        && profile == crate::gb::ViewOncePairingProfile::AndroidBaileys
-        && code.matches(',').count() >= 4
-        && let Some(prefix) = code.strip_suffix(",1")
-    {
-        format!("{prefix},9")
-    } else {
-        code.to_owned()
-    };
-    format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{rewritten}")
+    format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{code}")
 }
 
 /// Privacy-safe allowlist for the primary platform tag reported in `pair-success`
@@ -4031,17 +3962,35 @@ impl Worker {
                         rules: Arc::clone(&self.call_intercept_rules),
                     },
                 )));
-                let unlinked = client.pn().is_none() && client.lid().is_none();
-                self.pairing_raw_lease = unlinked.then(|| client.acquire_raw_node_forwarding());
+                let store_unlinked = client.pn().is_none() && client.lid().is_none();
+                let unlinked = store_unlinked && self.me_pn.is_none() && self.me_lid.is_none();
+                self.pairing_raw_lease =
+                    store_unlinked.then(|| client.acquire_raw_node_forwarding());
                 drop(client);
                 let handle = bot.spawn();
                 self.client = Some(handle.client());
                 self.handle = Some(handle);
-                self.set_status(LinkStatus::Connecting);
+                if unlinked {
+                    if !matches!(self.status, LinkStatus::LoggedOut) {
+                        let status = self.unlinked();
+                        self.set_status(status);
+                    }
+                } else {
+                    self.set_status(LinkStatus::Connecting);
+                }
             }
             Err(error) => self.set_status(LinkStatus::Failed(format!(
                 "Could not start WhatsApp: {error}"
             ))),
+        }
+    }
+
+    fn remove_session_db_files(&self) {
+        let session = self.dirs.session_db();
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let mut path = session.clone().into_os_string();
+            path.push(suffix);
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -5444,6 +5393,21 @@ impl Worker {
                     "link: pair-error (platform={})",
                     pair_platform_label(&pair_error.platform)
                 );
+                self.qr = None;
+                self.pair_code = None;
+                self.pairing_phone = None;
+                self.emit(Event::Error(
+                    "Could not finish pairing with your phone. Requesting a new code…".to_owned(),
+                ));
+                let status = self.unlinked();
+                self.set_status(status);
+                if self.me_pn.is_none() && self.me_lid.is_none() {
+                    self.stop_bot().await;
+                    self.remove_session_db_files();
+                    if !self.gb.dnd_mode {
+                        self.start_bot().await;
+                    }
+                }
             }
             E::Connected(_) => {
                 self.pairing_raw_lease = None;
@@ -10487,6 +10451,7 @@ impl Worker {
                     self.pair_code = None;
                     self.pairing_phone = None;
                     self.stop_bot().await;
+                    self.remove_session_db_files();
                     self.start_bot().await;
                 }
                 let now_passive = self.gb_passive_presence();
@@ -22435,11 +22400,10 @@ mod tests {
     }
 
     #[test]
-    fn view_once_device_props_override_covers_all_pairing_profiles() {
+    fn view_once_device_props_override_covers_verified_pairing_profile() {
         use crate::gb::ViewOncePairingProfile as Profile;
-        use whatsapp_rust::wacore::store::device::default_history_sync_config;
 
-        let desktop = device_props_override(false, Profile::AndroidBaileys);
+        let desktop = device_props_override(false, Profile::Business);
         assert_eq!(desktop.os.as_deref(), Some(device_name().as_str()));
         assert_eq!(
             desktop.platform_type,
@@ -22449,38 +22413,7 @@ mod tests {
         assert_eq!(desktop.require_full_sync, None);
         assert!(desktop.history_sync_config.is_none());
 
-        let baileys = device_props_override(true, Profile::AndroidBaileys);
-        assert_eq!(baileys.os.as_deref(), Some("13"));
-        assert_eq!(baileys.version, Some(baileys_app_version()));
-        assert_eq!(
-            baileys.platform_type,
-            Some(wa::device_props::PlatformType::ANDROID_PHONE)
-        );
-        assert_eq!(baileys.require_full_sync, Some(true));
-        let baileys_hist = baileys.history_sync_config.expect("baileys history config");
-        assert_eq!(baileys_hist.storage_quota_mb, Some(10240));
-        assert_eq!(baileys_hist.support_call_log_history, Some(false));
-        assert_eq!(baileys_hist.support_group_history, Some(false));
-        assert_eq!(baileys_hist.support_manus_history, None);
-        assert_eq!(baileys_hist.support_hatch_history, None);
-        assert_eq!(baileys_hist.inline_initial_payload_in_e2_ee_msg, Some(true));
-
-        for profile in [Profile::AndroidWeb, Profile::Ios] {
-            let props = device_props_override(true, profile);
-            assert_eq!(props.os.as_deref(), Some("Mac OS"));
-            assert_eq!(props.version, Some(baileys_app_version()));
-            assert_eq!(
-                props.platform_type,
-                Some(wa::device_props::PlatformType::CHROME)
-            );
-            assert_eq!(props.require_full_sync, Some(true));
-            let hist = props.history_sync_config.expect("history config");
-            let mut expected = default_history_sync_config();
-            expected.storage_quota_mb = Some(10240);
-            assert_eq!(hist, expected);
-        }
-
-        // Business MUST stay byte-for-byte identical to the verified working SMB_ANDROID override.
+        // Verified active companion SMB_ANDROID override.
         let biz = device_props_override(true, Profile::Business);
         assert_eq!(biz.os.as_deref(), Some("Android"));
         assert_eq!(
@@ -22493,7 +22426,7 @@ mod tests {
     }
 
     #[test]
-    fn view_once_client_profile_and_payloads_cover_all_four_profiles() {
+    fn view_once_client_profile_and_payloads_match_verified_smb_android() {
         use crate::gb::ViewOncePairingProfile as Profile;
         use whatsapp_rust::wacore::client_profile::{ClientProfile, WebSubPlatform};
         use whatsapp_rust::wacore::store::{Device, device::default_history_sync_config};
@@ -22525,7 +22458,7 @@ mod tests {
         };
 
         // 0. Default desktop/web registration + login payloads
-        let web_reg = build_device(false, Profile::AndroidBaileys, false).get_client_payload();
+        let web_reg = build_device(false, Profile::Business, false).get_client_payload();
         assert_eq!(
             web_reg.user_agent.as_option().and_then(|ua| ua.platform),
             Some(wa::client_payload::user_agent::Platform::WEB)
@@ -22541,157 +22474,10 @@ mod tests {
             decode_props(&web_reg).platform_type,
             Some(wa::device_props::PlatformType::DESKTOP)
         );
-        let web_login = build_device(false, Profile::AndroidBaileys, true).get_client_payload();
+        let web_login = build_device(false, Profile::Business, true).get_client_payload();
         assert_eq!(web_login.passive, Some(false));
 
-        // 1. AndroidBaileys (exact Baileys Browsers.android('13') wire shape)
-        let baileys_cp =
-            client_profile_for_pairing(true, Profile::AndroidBaileys).expect("baileys profile");
-        assert_eq!(
-            baileys_cp.user_agent_platform,
-            wa::client_payload::user_agent::Platform::ANDROID
-        );
-        assert_eq!(baileys_cp.device, web_defaults.device);
-        assert_eq!(baileys_cp.os_version, "0.1");
-        assert!(!baileys_cp.include_web_info);
-        assert!(baileys_cp.passive_login);
-
-        let baileys_reg = build_device(true, Profile::AndroidBaileys, false).get_client_payload();
-        let baileys_ua = baileys_reg.user_agent.as_option().expect("user_agent");
-        assert_eq!(
-            baileys_ua.platform,
-            Some(wa::client_payload::user_agent::Platform::ANDROID)
-        );
-        assert_eq!(baileys_ua.device.as_deref(), Some("Desktop"));
-        assert_eq!(baileys_ua.os_version.as_deref(), Some("0.1"));
-        assert_eq!(baileys_ua.os_build_number.as_deref(), Some("0.1"));
-        assert!(baileys_reg.web_info.is_unset());
-        let baileys_props = decode_props(&baileys_reg);
-        assert_eq!(baileys_props.os.as_deref(), Some("13"));
-        assert_eq!(
-            baileys_props.version.as_option(),
-            Some(&baileys_app_version())
-        );
-        assert_eq!(
-            baileys_props.platform_type,
-            Some(wa::device_props::PlatformType::ANDROID_PHONE)
-        );
-        assert_eq!(baileys_props.require_full_sync, Some(true));
-        let baileys_hist = baileys_props
-            .history_sync_config
-            .as_option()
-            .expect("history_sync_config");
-        assert_eq!(baileys_hist.storage_quota_mb, Some(10240));
-        assert_eq!(baileys_hist.support_call_log_history, Some(false));
-        assert_eq!(baileys_hist.support_group_history, Some(false));
-        assert_eq!(baileys_hist.support_manus_history, None);
-        assert_eq!(baileys_hist.support_hatch_history, None);
-        let baileys_login = build_device(true, Profile::AndroidBaileys, true).get_client_payload();
-        assert_eq!(
-            baileys_login
-                .user_agent
-                .as_option()
-                .and_then(|ua| ua.platform),
-            Some(wa::client_payload::user_agent::Platform::ANDROID)
-        );
-        assert!(baileys_login.web_info.is_unset());
-        assert_eq!(baileys_login.passive, Some(true));
-
-        // 2. AndroidWeb (@neoxr/baileys Chrome-Android hybrid)
-        let android_web_reg = build_device(true, Profile::AndroidWeb, false).get_client_payload();
-        let android_web_ua = android_web_reg.user_agent.as_option().expect("user_agent");
-        assert_eq!(
-            android_web_ua.platform,
-            Some(wa::client_payload::user_agent::Platform::ANDROID)
-        );
-        assert_eq!(android_web_ua.os_version.as_deref(), Some("0.1.0"));
-        assert_eq!(
-            android_web_reg
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
-        let android_web_props = decode_props(&android_web_reg);
-        assert_eq!(android_web_props.os.as_deref(), Some("Mac OS"));
-        assert_eq!(
-            android_web_props.version.as_option(),
-            Some(&baileys_app_version())
-        );
-        assert_eq!(
-            android_web_props.platform_type,
-            Some(wa::device_props::PlatformType::CHROME)
-        );
-        assert_eq!(android_web_props.require_full_sync, Some(true));
-        assert_eq!(
-            android_web_props
-                .history_sync_config
-                .as_option()
-                .and_then(|c| c.storage_quota_mb),
-            Some(10240)
-        );
-        let android_web_login = build_device(true, Profile::AndroidWeb, true).get_client_payload();
-        assert_eq!(
-            android_web_login
-                .user_agent
-                .as_option()
-                .and_then(|ua| ua.platform),
-            Some(wa::client_payload::user_agent::Platform::ANDROID)
-        );
-        assert_eq!(
-            android_web_login
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
-        assert_eq!(android_web_login.passive, Some(true));
-
-        // 3. Ios (@neoxr/baileys iOS hybrid)
-        let ios_reg = build_device(true, Profile::Ios, false).get_client_payload();
-        let ios_ua = ios_reg.user_agent.as_option().expect("user_agent");
-        assert_eq!(
-            ios_ua.platform,
-            Some(wa::client_payload::user_agent::Platform::IOS)
-        );
-        assert_eq!(ios_ua.os_version.as_deref(), Some("0.1.0"));
-        assert_eq!(
-            ios_reg
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
-        let ios_props = decode_props(&ios_reg);
-        assert_eq!(ios_props.os.as_deref(), Some("Mac OS"));
-        assert_eq!(ios_props.version.as_option(), Some(&baileys_app_version()));
-        assert_eq!(
-            ios_props.platform_type,
-            Some(wa::device_props::PlatformType::CHROME)
-        );
-        assert_eq!(ios_props.require_full_sync, Some(true));
-        assert_eq!(
-            ios_props
-                .history_sync_config
-                .as_option()
-                .and_then(|c| c.storage_quota_mb),
-            Some(10240)
-        );
-        let ios_login = build_device(true, Profile::Ios, true).get_client_payload();
-        assert_eq!(
-            ios_login.user_agent.as_option().and_then(|ua| ua.platform),
-            Some(wa::client_payload::user_agent::Platform::IOS)
-        );
-        assert_eq!(
-            ios_login
-                .web_info
-                .as_option()
-                .and_then(|info| info.web_sub_platform),
-            Some(WebSubPlatform::WEB_BROWSER)
-        );
-        assert_eq!(ios_login.passive, Some(true));
-
-        // 4. Business (MUST match legacy working SMB_ANDROID byte-for-byte!)
+        // 1. Verified SMB_ANDROID active companion profile
         let biz_cp = client_profile_for_pairing(true, Profile::Business).expect("biz profile");
         assert_eq!(
             biz_cp.user_agent_platform,
@@ -22703,11 +22489,8 @@ mod tests {
         assert_eq!(biz_cp.os_version, web_defaults.os_version);
         assert!(!biz_cp.passive_login);
 
-        // Compare encoded registration + login payloads against an explicit baseline
-        // device built with the exact previous working business=true settings.
         let mut baseline_device = build_device(true, Profile::Business, false);
         let mut new_device = baseline_device.clone();
-        // Reset phone_id to a deterministic value on both to verify byte-for-byte equality.
         let mut baseline_cp = ClientProfile::web();
         baseline_cp.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
         baseline_cp.include_web_info = true;
@@ -22754,43 +22537,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn view_once_qr_rewrites_trailing_client_type_only_for_android_baileys() {
+    async fn view_once_qr_preserves_genuine_client_type_one() {
         use crate::gb::ViewOncePairingProfile as Profile;
 
         let simple_qr = "ref,noise,identity,adv,1";
         let comma_ref_qr = "2@partA,partB,noise,identity,adv,1";
 
-        // AndroidBaileys rewrites trailing `,1` to `,9` and preserves deep-link prefix.
-        assert_eq!(
-            format_pairing_qr(simple_qr, true, Profile::AndroidBaileys),
-            "https://wa.me/settings/linked_devices#ref,noise,identity,adv,9"
-        );
-        assert_eq!(
-            format_pairing_qr(comma_ref_qr, true, Profile::AndroidBaileys),
-            "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,9"
-        );
-
-        // Disabled mode and all other profiles leave trailing `,1` unchanged.
-        assert_eq!(
-            format_pairing_qr(simple_qr, false, Profile::AndroidBaileys),
-            "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1"
-        );
-        for profile in [Profile::AndroidWeb, Profile::Ios, Profile::Business] {
+        for enabled in [false, true] {
             assert_eq!(
-                format_pairing_qr(simple_qr, true, profile),
-                "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1",
-                "profile {profile:?} must keep natural client_type 1"
+                format_pairing_qr(simple_qr, enabled, Profile::Business),
+                "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1"
             );
             assert_eq!(
-                format_pairing_qr(comma_ref_qr, true, profile),
+                format_pairing_qr(comma_ref_qr, enabled, Profile::Business),
                 "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1"
             );
         }
 
-        // End-to-end check through Worker::handle_wa_event(Event::PairingQrCode).
         let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
         worker.gb.view_once_android_pairing = true;
-        worker.gb.view_once_pairing_profile = Profile::AndroidBaileys;
+        worker.gb.view_once_pairing_profile = Profile::Business;
         let qr = wa_events::PairingQrCode::builder()
             .code(comma_ref_qr.into())
             .timeout(std::time::Duration::from_secs(20))
@@ -22800,7 +22566,7 @@ mod tests {
             .await;
         assert_eq!(
             worker.qr.as_deref(),
-            Some("https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,9")
+            Some("https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1")
         );
     }
 

@@ -5560,3 +5560,27 @@ msgstr ""
 
 msgid "Mentioned you in a status"
 msgstr ""
+
+msgid "App icon"
+msgstr ""
+
+msgid "Changes the window, taskbar, and tray icon. Exact dimensions: 512x512 px (PNG/WebP/SVG, 1:1 square) inside the app & on Linux; 256x256 px (.ico) in Windows shortcut Properties > Change Icon."
+msgstr ""
+
+msgid "Choose from computer…"
+msgstr ""
+
+msgid "Open icons folder"
+msgstr ""
+
+msgid "Custom (from computer)"
+msgstr ""
+
+msgid "Custom app icon applied (512x512 PNG & 256x256 ICO saved in icons folder)."
+msgstr ""
+
+msgid "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably."
+msgstr ""
+
+msgid "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably via QR code or phone code. Changing it after pairing requires unlinking and re-pairing."
+msgstr ""

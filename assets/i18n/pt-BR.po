@@ -6264,3 +6264,27 @@ msgstr "Alta qualidade permite até 1 MB para mais FPS e nitidez (trechos acima 
 
 msgid "Mentioned you in a status"
 msgstr "Mencionou você em um status"
+
+msgid "App icon"
+msgstr "Ícone do aplicativo"
+
+msgid "Changes the window, taskbar, and tray icon. Exact dimensions: 512x512 px (PNG/WebP/SVG, 1:1 square) inside the app & on Linux; 256x256 px (.ico) in Windows shortcut Properties > Change Icon."
+msgstr "Altera o ícone da janela, barra de tarefas e bandeja. Dimensões exatas: 512×512 px (PNG/WebP/SVG, quadrado 1:1) dentro do app e no Linux; 256×256 px (.ico) em Propriedades do atalho > Alterar Ícone no Windows."
+
+msgid "Choose from computer…"
+msgstr "Escolher do computador…"
+
+msgid "Open icons folder"
+msgstr "Abrir pasta de ícones"
+
+msgid "Custom (from computer)"
+msgstr "Personalizado (do computador)"
+
+msgid "Custom app icon applied (512x512 PNG & 256x256 ICO saved in icons folder)."
+msgstr "Ícone personalizado aplicado (PNG 512×512 e ICO 256×256 salvos na pasta de ícones)."
+
+msgid "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably."
+msgstr "Usa o perfil ativo verificado no registro para que o WhatsApp entregue as chaves de mídia de visualização única de forma estável."
+
+msgid "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably via QR code or phone code. Changing it after pairing requires unlinking and re-pairing."
+msgstr "Usa o perfil ativo verificado no registro para que o WhatsApp entregue chaves de mídia de visualização única de forma estável por QR Code ou código de telefone. Alterar após conectar exige desvincular e parear novamente."

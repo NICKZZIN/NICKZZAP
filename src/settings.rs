@@ -29,9 +29,15 @@ pub(crate) fn unhex(value: &str) -> Option<Vec<u8>> {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ThemeChoice {
-    /// Default ZapFast Plus AMOLED Black + Crimson Red theme matching the logo.
+    /// Default Amoled Purple theme (deep AMOLED black with soft purple accents).
     #[default]
-    #[serde(alias = "amoled_red", alias = "amoled-red")]
+    #[serde(
+        alias = "amoled_purple",
+        alias = "amoled-purple",
+        alias = "amoledpurple",
+        alias = "amoled_red",
+        alias = "amoled-red"
+    )]
     Crimson,
     Dark,
     Light,
@@ -55,11 +61,54 @@ impl ThemeChoice {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Crimson => "AMOLED Crimson",
+            Self::Crimson => "Amoled Purple",
             Self::Dark => "Dark",
             Self::Light => "Light",
             Self::System => "Follow system",
             Self::Messages => "Messages",
+        }
+    }
+}
+
+/// App icon preset or custom user-supplied image for window, taskbar, and tray.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppIconChoice {
+    #[default]
+    Default,
+    Purple,
+    Classic,
+    Flat,
+    Circle,
+    Solid,
+    Outline,
+    Cyan,
+    Custom,
+}
+
+impl AppIconChoice {
+    pub const PRESETS: [Self; 8] = [
+        Self::Default,
+        Self::Purple,
+        Self::Classic,
+        Self::Flat,
+        Self::Circle,
+        Self::Solid,
+        Self::Outline,
+        Self::Cyan,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::Purple => "Amoled Purple",
+            Self::Classic => "WhatsApp Classic",
+            Self::Flat => "WhatsApp Flat",
+            Self::Circle => "WhatsApp Circle",
+            Self::Solid => "WhatsApp Solid",
+            Self::Outline => "WhatsApp Outline",
+            Self::Cyan => "WhatsApp Cyan",
+            Self::Custom => "Custom (from computer)",
         }
     }
 }
@@ -576,6 +625,12 @@ pub struct Settings {
     pub window_y: Option<f32>,
     /// Whether the window was maximized when it last closed.
     pub window_maximized: bool,
+    /// Selected app icon preset or custom user-provided icon.
+    #[serde(default)]
+    pub app_icon: AppIconChoice,
+    /// Stored path to the user's custom app icon (`512x512` PNG) when `app_icon == AppIconChoice::Custom`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_app_icon: Option<std::path::PathBuf>,
     /// GBWhatsApp-inspired privacy, productivity, media, status, and appearance features.
     #[serde(default)]
     pub gb: crate::gb::GbSettings,
@@ -638,6 +693,8 @@ impl Default for Settings {
             window_x: None,
             window_y: None,
             window_maximized: false,
+            app_icon: AppIconChoice::Default,
+            custom_app_icon: None,
             gb: crate::gb::GbSettings::default(),
         }
     }

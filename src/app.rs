@@ -942,6 +942,10 @@ pub struct App {
     dock: Option<fastframe_tray::Dock>,
     /// The unread level the tray icon shows (`util::tray_badge_level`).
     tray_badge: u32,
+    /// The app icon generation last pushed to the system tray.
+    tray_icon_generation: u64,
+    /// The app icon generation last pushed to the OS window viewport.
+    window_icon_generation: u64,
     /// A new window asks for the focus with its first frame.
     wants_focus: bool,
     /// When the wheel last switched account.
@@ -1874,6 +1878,8 @@ impl App {
             tray_failed: false,
             dock: None,
             tray_badge: 0,
+            tray_icon_generation: crate::util::app_icon_generation(),
+            window_icon_generation: crate::util::app_icon_generation(),
             wants_focus: false,
             account_wheeled: None,
             tray_colour_checked: None,
@@ -2511,6 +2517,7 @@ impl App {
         // back on, not on every frame.
         self.tray_failed = self.tray.is_none();
         self.tray_badge = 0;
+        self.tray_icon_generation = crate::util::app_icon_generation();
         self.tray_colour_checked = None;
     }
 
@@ -2535,15 +2542,17 @@ impl App {
             }
         }
         self.sync_tray_colour(Instant::now());
-        // The same count as the taskbar's; a new icon only when it shows.
+        // The same count as the taskbar's; a new icon when it or the app icon changes.
         let count = self.unread_chat_count_everywhere();
         let level = crate::util::tray_badge_level(count);
-        if level != self.tray_badge
+        let icon_gen = crate::util::app_icon_generation();
+        if (level != self.tray_badge || icon_gen != self.tray_icon_generation)
             && let Some(tray) = &mut self.tray
         {
             let (icon, _template) = crate::util::tray_icons(count);
             tray.set_icon(icon, None);
             self.tray_badge = level;
+            self.tray_icon_generation = icon_gen;
         }
     }
 
@@ -8154,6 +8163,20 @@ impl App {
     /// from `eframe::App::logic`, after [`Self::background_frame`].
     pub fn window_logic(&mut self, ctx: &egui::Context) {
         self.sync_window_state(ctx);
+        let icon_gen = crate::util::app_icon_generation();
+        if icon_gen != self.window_icon_generation {
+            self.window_icon_generation = icon_gen;
+            #[cfg(not(target_os = "macos"))]
+            {
+                const SIZE: usize = 128;
+                let icon = egui::IconData {
+                    rgba: crate::util::app_icon_rgba(SIZE),
+                    width: SIZE as u32,
+                    height: SIZE as u32,
+                };
+                ctx.send_viewport_cmd(egui::ViewportCommand::Icon(Some(std::sync::Arc::new(icon))));
+            }
+        }
         // Close the window and continue headless when background mode is
         // enabled. Decided here rather than in `frame_ui`, which eframe skips
         // for a minimized window: closing one from the taskbar quit instead.
@@ -12071,6 +12094,48 @@ impl App {
                     self.apply_theme(ctx);
                 }
             }
+            Action::SetAppIcon(choice) => {
+                self.settings.app_icon = choice;
+                self.mark_settings_dirty();
+                #[cfg(not(test))]
+                crate::util::apply_app_icon_setting(
+                    choice,
+                    self.settings.custom_app_icon.as_deref(),
+                );
+                self.sync_tray();
+                ctx.request_repaint();
+            }
+            Action::PickCustomAppIcon => {
+                let tx = self.gb.ensure_bg_channel();
+                let waker = self.waker.clone();
+                std::thread::spawn(move || {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Icons (512x512 PNG, ICO, WebP, SVG)",
+                            &["png", "ico", "webp", "svg", "jpg", "jpeg"],
+                        )
+                        .pick_file()
+                    {
+                        let _ = tx.send(crate::gb::GbBgEvent::CustomAppIconPicked(path));
+                        waker.wake();
+                    }
+                });
+            }
+            Action::OpenAppIconsFolder => {
+                match crate::util::export_bundled_icons_dir(&self.dirs.config) {
+                    Ok(dir) => {
+                        if let Err(error) = open::that(&dir) {
+                            self.toast_error(format!(
+                                "Could not open {}: {error}",
+                                dir.display()
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        self.toast_error(format!("Could not prepare icons folder: {error}"));
+                    }
+                }
+            }
             Action::SetWallpaperColor(color) => {
                 if self.palette.dark {
                     self.settings.dark_wallpaper_color = color;
@@ -15017,6 +15082,26 @@ impl App {
                                 "{copied} mídia(s) exportada(s) para {}",
                                 folder.display()
                             ));
+                        }
+                    }
+                    crate::gb::GbBgEvent::CustomAppIconPicked(path) => {
+                        match crate::util::import_and_apply_custom_icon(&path, &self.dirs.config) {
+                            Ok(saved_png) => {
+                                self.settings.app_icon = crate::settings::AppIconChoice::Custom;
+                                self.settings.custom_app_icon = Some(saved_png);
+                                self.mark_settings_dirty();
+                                self.sync_tray();
+                                self.toast(
+                                    crate::i18n::gettext(
+                                        self.locale,
+                                        "Custom app icon applied (512x512 PNG & 256x256 ICO saved in icons folder).",
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                            Err(error) => {
+                                self.toast_error(error);
+                            }
                         }
                     }
                     crate::gb::GbBgEvent::ChatWallpaperPicked { chat, path } => {

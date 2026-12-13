@@ -5,8 +5,8 @@ edition = "2024"
 rust-version = "1.98"
 license = "MIT"
 description = "A native WhatsApp client built with Rust and egui"
-homepage = "https://zapfast.rocks"
-repository = "https://github.com/lucasapolinarioo/zapfast-plus"
+homepage = "https://github.com/NICKZZIN/NICKZZAP"
+repository = "https://github.com/NICKZZIN/NICKZZAP"
 keywords = ["whatsapp", "chat", "egui", "messaging"]
 categories = ["gui"]
 
@@ -331,11 +331,6 @@ png = "0.18"
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 # Finds and triggers application menu items in the menu test.
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSMenu", "NSMenuItem"] }
-
-# AppKit menus run on the main thread, which libtest does not test on.
-[[test]]
-name = "macos_menu"
-harness = false
 
 [features]
 # Sample data, layout tests, and screenshots. Not used in release builds.

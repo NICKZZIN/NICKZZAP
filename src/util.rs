@@ -771,14 +771,437 @@ const MARK: &[u8] = include_bytes!("../packaging/icons/zapfast.svg");
 const SMALL_MARK: &[u8] = include_bytes!("../packaging/icons/zapfast-small.svg");
 const SMALL_BELOW: usize = 40;
 
-/// Rasterizes the logo to straight-alpha RGBA.
-pub fn app_icon_rgba(size: usize) -> Vec<u8> {
+const PRESET_PURPLE_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-purple.png");
+const PRESET_CLASSIC_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-classic.png");
+const PRESET_FLAT_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-flat.png");
+const PRESET_CIRCLE_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-circle.png");
+const PRESET_SOLID_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-solid.png");
+const PRESET_OUTLINE_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-outline.png");
+const PRESET_CYAN_PNG: &[u8] = include_bytes!("../packaging/icons/presets/whatsapp-cyan.png");
+
+const PRESET_PURPLE_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-purple.ico");
+const PRESET_CLASSIC_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-classic.ico");
+const PRESET_FLAT_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-flat.ico");
+const PRESET_CIRCLE_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-circle.ico");
+const PRESET_SOLID_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-solid.ico");
+const PRESET_OUTLINE_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-outline.ico");
+const PRESET_CYAN_ICO: &[u8] = include_bytes!("../packaging/windows/icons/whatsapp-cyan.ico");
+const DEFAULT_WINDOWS_ICO: &[u8] = include_bytes!("../packaging/windows/zapfast.ico");
+
+struct ActiveAppIcon {
+    base: Option<image::RgbaImage>,
+    scaled: std::collections::HashMap<usize, Vec<u8>>,
+}
+
+fn active_icon_slot() -> &'static std::sync::RwLock<ActiveAppIcon> {
+    static SLOT: std::sync::OnceLock<std::sync::RwLock<ActiveAppIcon>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| {
+        std::sync::RwLock::new(ActiveAppIcon {
+            base: None,
+            scaled: std::collections::HashMap::new(),
+        })
+    })
+}
+
+static APP_ICON_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Monotonic counter incremented whenever the active app icon changes.
+pub fn app_icon_generation() -> u64 {
+    APP_ICON_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn preset_png_bytes(choice: crate::settings::AppIconChoice) -> Option<&'static [u8]> {
+    use crate::settings::AppIconChoice;
+    match choice {
+        AppIconChoice::Default | AppIconChoice::Custom => None,
+        AppIconChoice::Purple => Some(PRESET_PURPLE_PNG),
+        AppIconChoice::Classic => Some(PRESET_CLASSIC_PNG),
+        AppIconChoice::Flat => Some(PRESET_FLAT_PNG),
+        AppIconChoice::Circle => Some(PRESET_CIRCLE_PNG),
+        AppIconChoice::Solid => Some(PRESET_SOLID_PNG),
+        AppIconChoice::Outline => Some(PRESET_OUTLINE_PNG),
+        AppIconChoice::Cyan => Some(PRESET_CYAN_PNG),
+    }
+}
+
+/// Rasterizes a specific preset choice to straight-alpha RGBA (`size x size`),
+/// used for rendering thumbnails in the Settings icon picker.
+pub fn preset_icon_rgba(choice: crate::settings::AppIconChoice, size: usize) -> Vec<u8> {
+    let side = size.max(1);
+    if let Some(png) = preset_png_bytes(choice)
+        && let Ok(decoded) = image::load_from_memory(png)
+    {
+        let rgba = decoded.into_rgba8();
+        if rgba.width() == side as u32 && rgba.height() == side as u32 {
+            return rgba.into_raw();
+        }
+        return image::imageops::resize(
+            &rgba,
+            side as u32,
+            side as u32,
+            image::imageops::FilterType::Lanczos3,
+        )
+        .into_raw();
+    }
+    default_app_icon_rgba(side)
+}
+
+fn default_app_icon_rgba(size: usize) -> Vec<u8> {
     let mark = if size < SMALL_BELOW { SMALL_MARK } else { MARK };
     match render_mark(mark, size) {
         Some(rgba) => rgba,
         // Fall back to an accent disc if the embedded SVG cannot render.
         None => plain_disc(size),
     }
+}
+
+/// Decodes an arbitrary user-selected icon file (`.png`, `.ico`, `.webp`,
+/// `.jpg`, `.gif`, or `.svg`) and fits it centered onto a `512x512` RGBA square.
+pub fn decode_custom_icon_bytes(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    let raw = if bytes.len() >= 6 && bytes[..4] == [0, 0, 1, 0] {
+        decode_ico_largest_rgba(bytes)?
+    } else if let Ok(img) = image::load_from_memory(bytes) {
+        img.into_rgba8()
+    } else if let Some(svg_rgba) = render_mark(bytes, 512)
+        && let Some(img) = image::RgbaImage::from_raw(512, 512, svg_rgba)
+    {
+        img
+    } else {
+        return Err(
+            "Unsupported icon file. Choose a PNG, ICO, WebP, JPG, or SVG image.".to_owned(),
+        );
+    };
+    if raw.width() == 0 || raw.height() == 0 {
+        return Err("Icon image has invalid zero dimensions.".to_owned());
+    }
+    Ok(fit_square_rgba(&raw, 512))
+}
+
+fn fit_square_rgba(src: &image::RgbaImage, target: u32) -> image::RgbaImage {
+    if src.width() == target && src.height() == target {
+        return src.clone();
+    }
+    let scale = (target as f32 / src.width() as f32).min(target as f32 / src.height() as f32);
+    let w = ((src.width() as f32 * scale).round() as u32).clamp(1, target);
+    let h = ((src.height() as f32 * scale).round() as u32).clamp(1, target);
+    let resized = image::imageops::resize(src, w, h, image::imageops::FilterType::Lanczos3);
+    if w == target && h == target {
+        return resized;
+    }
+    let mut canvas = image::RgbaImage::new(target, target);
+    let x = i64::from((target - w) / 2);
+    let y = i64::from((target - h) / 2);
+    image::imageops::overlay(&mut canvas, &resized, x, y);
+    canvas
+}
+
+fn decode_ico_largest_rgba(bytes: &[u8]) -> Result<image::RgbaImage, String> {
+    let count = usize::from(u16::from_le_bytes([bytes[4], bytes[5]]));
+    let table_end = 6usize.saturating_add(count.saturating_mul(16));
+    if count == 0 || bytes.len() < table_end {
+        return Err("Invalid ICO header.".to_owned());
+    }
+    let mut best: Option<(u32, u16, &[u8])> = None;
+    for idx in 0..count {
+        let base = 6 + idx * 16;
+        let entry = &bytes[base..base + 16];
+        let w = if entry[0] == 0 {
+            256
+        } else {
+            u32::from(entry[0])
+        };
+        let h = if entry[1] == 0 {
+            256
+        } else {
+            u32::from(entry[1])
+        };
+        let bpp = u16::from_le_bytes([entry[6], entry[7]]);
+        let len = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+        let off = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
+        if len == 0 || off.saturating_add(len) > bytes.len() {
+            continue;
+        }
+        let score = w.saturating_mul(h);
+        let slice = &bytes[off..off + len];
+        if best.is_none_or(|(prev_score, prev_bpp, _)| (score, bpp) > (prev_score, prev_bpp)) {
+            best = Some((score, bpp, slice));
+        }
+    }
+    let (_, _, frame) = best.ok_or_else(|| "ICO contains no readable icon frames.".to_owned())?;
+    if frame.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return image::load_from_memory(frame)
+            .map(|img| img.into_rgba8())
+            .map_err(|err| format!("Could not decode PNG inside ICO: {err}"));
+    }
+    if frame.len() >= 40 {
+        let header_size = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) as usize;
+        let width = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        let height_doubled = i32::from_le_bytes([frame[8], frame[9], frame[10], frame[11]]);
+        let bpp = u16::from_le_bytes([frame[14], frame[15]]);
+        let compression = u32::from_le_bytes([frame[16], frame[17], frame[18], frame[19]]);
+        let height = height_doubled / 2;
+        if header_size >= 40 && width > 0 && height != 0 && bpp == 32 && compression == 0 {
+            let w = width as u32;
+            let h = height.unsigned_abs();
+            let pixel_bytes = (w as usize).saturating_mul(h as usize).saturating_mul(4);
+            if frame.len() >= header_size.saturating_add(pixel_bytes) {
+                let src = &frame[header_size..header_size + pixel_bytes];
+                let mut out = vec![0u8; pixel_bytes];
+                let bottom_up = height > 0;
+                let h_usize = h as usize;
+                for row in 0..h_usize {
+                    let src_row = if bottom_up { h_usize - 1 - row } else { row };
+                    for col in 0..w as usize {
+                        let si = (src_row * w as usize + col) * 4;
+                        let di = (row * w as usize + col) * 4;
+                        out[di] = src[si + 2];
+                        out[di + 1] = src[si + 1];
+                        out[di + 2] = src[si];
+                        out[di + 3] = src[si + 3];
+                    }
+                }
+                if let Some(img) = image::RgbaImage::from_raw(w, h, out) {
+                    return Ok(img);
+                }
+            }
+        }
+    }
+    Err("Unsupported ICO frame encoding (use a 32-bit RGBA/PNG ICO or a 512x512 PNG).".to_owned())
+}
+
+/// Encodes an RGBA image into a multi-resolution `.ico` (`16x16`, `32x32`,
+/// `48x48`, `256x256` PNG frames) suitable for Windows shortcut Properties.
+pub fn encode_rgba_to_ico(base: &image::RgbaImage) -> Result<Vec<u8>, String> {
+    const SIZES: [u32; 4] = [16, 32, 48, 256];
+    let mut frames: Vec<(u32, Vec<u8>)> = Vec::with_capacity(SIZES.len());
+    for side in SIZES {
+        let scaled = fit_square_rgba(base, side);
+        let mut png_bytes = Vec::new();
+        scaled
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .map_err(|err| format!("Could not encode ICO frame: {err}"))?;
+        frames.push((side, png_bytes));
+    }
+    let count = frames.len() as u16;
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0, 0, 1, 0]);
+    out.extend_from_slice(&count.to_le_bytes());
+    let mut offset = (6 + frames.len() * 16) as u32;
+    for (side, data) in &frames {
+        let dim_byte = u8::try_from(*side).unwrap_or(0);
+        let len = data.len() as u32;
+        out.push(dim_byte);
+        out.push(dim_byte);
+        out.push(0);
+        out.push(0);
+        out.extend_from_slice(&1u16.to_le_bytes());
+        out.extend_from_slice(&32u16.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&offset.to_le_bytes());
+        offset = offset.saturating_add(len);
+    }
+    for (_, data) in &frames {
+        out.extend_from_slice(data);
+    }
+    Ok(out)
+}
+
+/// Imports a user-selected icon file into `config_dir/icons/`, writing both
+/// `custom-icon.png` (`512x512`) and `custom-icon.ico` (`256x256` multi-size),
+/// and activates it immediately. Returns the stored PNG path.
+pub fn import_and_apply_custom_icon(
+    source: &std::path::Path,
+    config_dir: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    let bytes = std::fs::read(source)
+        .map_err(|err| format!("Could not read {}: {err}", source.display()))?;
+    let square = decode_custom_icon_bytes(&bytes)?;
+    let icons_dir = config_dir.join("icons");
+    std::fs::create_dir_all(&icons_dir)
+        .map_err(|err| format!("Could not create {}: {err}", icons_dir.display()))?;
+    let png_path = icons_dir.join("custom-icon.png");
+    let mut png_bytes = Vec::new();
+    square
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .map_err(|err| format!("Could not encode custom PNG: {err}"))?;
+    std::fs::write(&png_path, &png_bytes)
+        .map_err(|err| format!("Could not save {}: {err}", png_path.display()))?;
+    if let Ok(ico_bytes) = encode_rgba_to_ico(&square) {
+        let _ = std::fs::write(icons_dir.join("custom-icon.ico"), ico_bytes);
+    }
+    set_active_icon_image(Some(square));
+    sync_linux_desktop_icon(crate::settings::AppIconChoice::Custom, Some(&png_path));
+    Ok(png_path)
+}
+
+/// Exports all bundled `.ico` and `.png` icon presets into `config_dir/icons/`
+/// so users can browse and pick them in OS shortcut / `.desktop` Properties.
+pub fn export_bundled_icons_dir(
+    config_dir: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    let dir = config_dir.join("icons");
+    std::fs::create_dir_all(&dir)?;
+    let _ = std::fs::write(dir.join("zapfast-default.ico"), DEFAULT_WINDOWS_ICO);
+    for (slug, png, ico) in [
+        ("whatsapp-purple", PRESET_PURPLE_PNG, PRESET_PURPLE_ICO),
+        ("whatsapp-classic", PRESET_CLASSIC_PNG, PRESET_CLASSIC_ICO),
+        ("whatsapp-flat", PRESET_FLAT_PNG, PRESET_FLAT_ICO),
+        ("whatsapp-circle", PRESET_CIRCLE_PNG, PRESET_CIRCLE_ICO),
+        ("whatsapp-solid", PRESET_SOLID_PNG, PRESET_SOLID_ICO),
+        ("whatsapp-outline", PRESET_OUTLINE_PNG, PRESET_OUTLINE_ICO),
+        ("whatsapp-cyan", PRESET_CYAN_PNG, PRESET_CYAN_ICO),
+    ] {
+        let _ = std::fs::write(dir.join(format!("{slug}.png")), png);
+        let _ = std::fs::write(dir.join(format!("{slug}.ico")), ico);
+    }
+    Ok(dir)
+}
+
+fn set_active_icon_image(next: Option<image::RgbaImage>) {
+    if let Ok(mut guard) = active_icon_slot().write() {
+        guard.base = next;
+        guard.scaled.clear();
+    }
+    APP_ICON_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Applies the configured [`crate::settings::AppIconChoice`] to the process
+/// (window, taskbar, tray, in-app mark, and on Linux the user desktop entry).
+pub fn apply_app_icon_setting(
+    choice: crate::settings::AppIconChoice,
+    custom_path: Option<&std::path::Path>,
+) {
+    use crate::settings::AppIconChoice;
+    match choice {
+        AppIconChoice::Default => {
+            set_active_icon_image(None);
+            sync_linux_desktop_icon(choice, None);
+        }
+        AppIconChoice::Custom => {
+            let loaded = custom_path
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|bytes| decode_custom_icon_bytes(&bytes).ok());
+            set_active_icon_image(loaded);
+            sync_linux_desktop_icon(choice, custom_path);
+        }
+        preset => {
+            let loaded = preset_png_bytes(preset)
+                .and_then(|bytes| image::load_from_memory(bytes).ok())
+                .map(|img| img.into_rgba8());
+            set_active_icon_image(loaded);
+            sync_linux_desktop_icon(preset, None);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sync_linux_desktop_icon(
+    choice: crate::settings::AppIconChoice,
+    custom_path: Option<&std::path::Path>,
+) {
+    use crate::settings::AppIconChoice;
+    let Some(base) = directories::BaseDirs::new() else {
+        return;
+    };
+    let data_dir = base.data_local_dir();
+    let apps_dir = data_dir.join("applications");
+    let user_desktop = apps_dir.join("zapfast.desktop");
+    let icon_target = match choice {
+        AppIconChoice::Default => {
+            if !user_desktop.is_file() {
+                return;
+            }
+            "zapfast".to_owned()
+        }
+        AppIconChoice::Custom => match custom_path.filter(|p| p.is_file()) {
+            Some(p) => p.to_string_lossy().into_owned(),
+            None => return,
+        },
+        preset => {
+            let Some(png) = preset_png_bytes(preset) else {
+                return;
+            };
+            let icons_dir = data_dir.join("icons/hicolor/512x512/apps");
+            if std::fs::create_dir_all(&icons_dir).is_err() {
+                return;
+            }
+            let dst = icons_dir.join("zapfast-active-icon.png");
+            if std::fs::write(&dst, png).is_err() {
+                return;
+            }
+            dst.to_string_lossy().into_owned()
+        }
+    };
+    let template = if user_desktop.is_file() {
+        std::fs::read_to_string(&user_desktop).ok()
+    } else {
+        std::fs::read_to_string("/usr/share/applications/zapfast.desktop").ok()
+    };
+    let Some(content) = template else {
+        return;
+    };
+    if std::fs::create_dir_all(&apps_dir).is_err() {
+        return;
+    }
+    let mut replaced = false;
+    let updated: String = content
+        .lines()
+        .map(|line| {
+            if !replaced && line.starts_with("Icon=") {
+                replaced = true;
+                format!("Icon={icon_target}")
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let _ = std::fs::write(&user_desktop, format!("{updated}\n"));
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_linux_desktop_icon(
+    _choice: crate::settings::AppIconChoice,
+    _custom_path: Option<&std::path::Path>,
+) {
+}
+
+/// Rasterizes the active app icon (or shipped SVG mark) to straight-alpha RGBA.
+pub fn app_icon_rgba(size: usize) -> Vec<u8> {
+    let side = size.max(1);
+    if let Ok(guard) = active_icon_slot().read()
+        && let Some(base) = &guard.base
+    {
+        if let Some(cached) = guard.scaled.get(&side) {
+            return cached.clone();
+        }
+        let resized = if base.width() == side as u32 && base.height() == side as u32 {
+            base.clone().into_raw()
+        } else {
+            image::imageops::resize(
+                base,
+                side as u32,
+                side as u32,
+                image::imageops::FilterType::Lanczos3,
+            )
+            .into_raw()
+        };
+        drop(guard);
+        if side <= 256
+            && let Ok(mut write_guard) = active_icon_slot().write()
+            && write_guard.base.is_some()
+        {
+            write_guard.scaled.insert(side, resized.clone());
+        }
+        return resized;
+    }
+    default_app_icon_rgba(side)
 }
 
 fn render_mark(mark: &[u8], size: usize) -> Option<Vec<u8>> {
@@ -1494,6 +1917,20 @@ mod tests {
     fn both_marks_render() {
         assert!(render_mark(MARK, 128).is_some());
         assert!(render_mark(SMALL_MARK, 22).is_some());
+    }
+
+    #[test]
+    fn bundled_preset_icons_and_ico_roundtrip_decode_cleanly() {
+        for choice in crate::settings::AppIconChoice::PRESETS {
+            let rgba = super::preset_icon_rgba(choice, 32);
+            assert_eq!(rgba.len(), 32 * 32 * 4);
+        }
+        let parsed = super::decode_custom_icon_bytes(super::PRESET_PURPLE_PNG).expect("valid png");
+        assert_eq!((parsed.width(), parsed.height()), (512, 512));
+        let ico = super::encode_rgba_to_ico(&parsed).expect("valid ico");
+        assert_eq!(&ico[..4], &[0, 0, 1, 0]);
+        let from_ico = super::decode_custom_icon_bytes(&ico).expect("decode generated ico");
+        assert_eq!((from_ico.width(), from_ico.height()), (512, 512));
     }
 }
 

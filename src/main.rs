@@ -340,6 +340,12 @@ fn run() -> eframe::Result<()> {
         icon: Some("zapfast".into()),
     });
     let settings = settings::Settings::load(&dirs.settings_file());
+    if !demo {
+        zapfast::util::apply_app_icon_setting(
+            settings.app_icon,
+            settings.custom_app_icon.as_deref(),
+        );
+    }
     // The drawn title bar (Windows and Linux): GNOME's button layout and
     // icons, read once, and the choice every window is made with.
     fastframe_titlebar::init();
@@ -350,7 +356,7 @@ fn run() -> eframe::Result<()> {
     fastframe_titlebar::set_enabled(custom_titlebar);
     // A Cargo build has no application bundle to supply its Dock icon.
     #[cfg(target_os = "macos")]
-    if let Err(error) = fastframe_dock::set_icon(include_bytes!("../packaging/macos/icon-1024.png"))
+    if let Err(error) = fastframe_dock::set_icon(include_bytes!("../packaging/icons/app-logo.png"))
     {
         log::warn!("could not set the Dock icon: {error}");
     }

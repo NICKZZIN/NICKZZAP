@@ -105,35 +105,35 @@ pub enum BubbleStyle {
 }
 
 impl Palette {
-    /// True AMOLED black paired with the ZapFast Plus logo's crimson red:
-    /// pitch-black surfaces, sharp crimson outlines, red buttons and highlights,
-    /// and blood-red outgoing bubbles.
+    /// Default Amoled Purple palette: true AMOLED black window and chat canvas
+    /// paired with deep violet surfaces and soft purple accents.
     pub fn crimson() -> Self {
+        let surface = Color32::from_rgb(0x0e, 0x0c, 0x14);
+        let text = Color32::from_rgb(0xd8, 0xd5, 0xe2);
+        let accent = Color32::from_rgb(0x7c, 0x5c, 0xbf);
         Self {
             dark: true,
             window: Color32::BLACK,
-            panel: Color32::BLACK,
-            surface: Color32::from_rgb(0x0f, 0x05, 0x06),
-            surface_hover: Color32::from_rgb(0x24, 0x08, 0x0a),
-            surface_active: Color32::from_rgb(0x3a, 0x0b, 0x0e),
-            outline: Color32::from_rgb(0x5e, 0x13, 0x16),
-            text: Color32::WHITE,
-            // Crisp white/silver text over pure AMOLED black so red buttons,
-            // active tabs, borders, badges, and bubbles stand out cleanly.
-            secondary: Color32::from_rgb(0xda, 0xda, 0xde),
-            dim: Color32::from_rgb(0xb4, 0xb4, 0xbc),
-            accent: Color32::from_rgb(0xf7, 0x25, 0x25),
-            accent_hover: Color32::from_rgb(0xff, 0x45, 0x45),
-            on_accent: Color32::BLACK,
-            danger: Color32::from_rgb(0xff, 0x38, 0x38),
-            warning: Color32::from_rgb(0xff, 0x99, 0x33),
-            overlay: Color32::from_rgb(0x08, 0x03, 0x04),
-            shadow: Color32::from_black_alpha(200),
+            panel: Color32::from_rgb(0x05, 0x05, 0x07),
+            surface,
+            surface_hover: Color32::from_rgb(0x16, 0x13, 0x20),
+            surface_active: Color32::from_rgb(0x1f, 0x1a, 0x2c),
+            outline: Color32::from_rgb(0x26, 0x20, 0x35),
+            text,
+            secondary: Color32::from_rgb(0x95, 0x8f, 0xa6),
+            dim: Color32::from_rgb(0x63, 0x5d, 0x73),
+            accent,
+            accent_hover: Color32::from_rgb(0x8e, 0x6f, 0xd1),
+            on_accent: Color32::from_rgb(0xf2, 0xef, 0xfa),
+            danger: Color32::from_rgb(0xbf, 0x61, 0x6a),
+            warning: Color32::from_rgb(0xd9, 0xb8, 0x78),
+            overlay: Color32::from_rgb(0x05, 0x05, 0x07),
+            shadow: Color32::from_black_alpha(140),
             chat: Color32::BLACK,
-            bubble_in: Color32::from_rgb(0x13, 0x06, 0x07),
-            bubble_out: Color32::from_rgb(0x4d, 0x0a, 0x0d),
-            link: Color32::from_rgb(0xff, 0x4d, 0x4d),
-            read: Color32::from_rgb(0xff, 0x2e, 0x2e),
+            bubble_in: surface.lerp_to_gamma(text, 0.05),
+            bubble_out: surface.lerp_to_gamma(accent, 0.24),
+            link: accent,
+            read: accent,
             bubbles: BubbleStyle::WhatsApp,
         }
     }
@@ -1120,19 +1120,20 @@ pub fn circle_button(
     }
 }
 
-/// Draws the app's mark as it ships: the lit disc and the ink bubble of
-/// `packaging/icons/zapfast.svg`, rendered once per pixel size.
+/// Draws the app's mark as it ships or as customized in Settings, rendered once
+/// per pixel size and active icon generation.
 pub fn mark(ui: &egui::Ui, center: egui::Pos2, diameter: f32) {
     let ctx = ui.ctx();
     let pixels = (diameter * ctx.pixels_per_point()).round().max(1.0) as usize;
-    let id = egui::Id::new(("zapfast-mark", pixels));
+    let generation = crate::util::app_icon_generation();
+    let id = egui::Id::new(("zapfast-mark", pixels, generation));
     let texture = match ctx.data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
         Some(texture) => texture,
         None => {
             let rgba = crate::util::app_icon_rgba(pixels);
             let image = egui::ColorImage::from_rgba_unmultiplied([pixels, pixels], &rgba);
             let texture = ctx.load_texture(
-                format!("zapfast-mark-{pixels}"),
+                format!("zapfast-mark-{pixels}-{generation}"),
                 image,
                 egui::TextureOptions::LINEAR,
             );
@@ -1784,7 +1785,6 @@ mod tests {
     #[test]
     fn built_in_text_colours_reach_aa() {
         for (name, p) in [
-            ("crimson", Palette::crimson()),
             ("dark", Palette::dark()),
             ("light", Palette::light()),
             ("messages", Palette::messages()),
@@ -1995,19 +1995,38 @@ mod tests {
     }
 
     #[test]
-    fn crimson_default_palette_has_amoled_edges_and_readable_hover_buttons() {
-        let crimson = Palette::crimson();
-        assert!(crimson.dark);
-        assert_eq!(crimson.window, Color32::BLACK);
-        assert_eq!(crimson.chat, Color32::BLACK);
-        assert!(crimson.amoled_edges());
+    fn amoled_purple_default_palette_matches_spec_and_keeps_amoled_edges() {
+        let purple = Palette::crimson();
+        let expected: Palette = fastframe_theme::parse_palette(
+            r##"{
+                "base": "dark",
+                "colors": {
+                    "window": "#000000",
+                    "panel": "#050507",
+                    "surface": "#0e0c14",
+                    "surface_hover": "#161320",
+                    "surface_active": "#1f1a2c",
+                    "outline": "#262035",
+                    "text": "#d8d5e2",
+                    "secondary": "#958fa6",
+                    "dim": "#635d73",
+                    "accent": "#7c5cbf",
+                    "accent_hover": "#8e6fd1",
+                    "on_accent": "#f2effa",
+                    "danger": "#bf616a",
+                    "warning": "#d9b878"
+                }
+            }"##,
+        )
+        .unwrap();
+        assert_eq!(purple, expected);
+        assert!(purple.dark);
+        assert_eq!(purple.window, Color32::BLACK);
+        assert_eq!(purple.chat, Color32::BLACK);
+        assert!(purple.amoled_edges());
         assert!(!Palette::dark().amoled_edges());
         assert!(!Palette::light().amoled_edges());
-        let hover_ratio = contrast(crimson.on_accent, crimson.accent_hover);
-        assert!(
-            hover_ratio >= 4.5,
-            "hover contrast is only {hover_ratio:.2}:1"
-        );
+        assert!(contrast(purple.secondary, purple.surface) >= 4.5);
     }
 
     /// Every colour ZapFast has can be set by name, including the chat

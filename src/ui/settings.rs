@@ -368,6 +368,14 @@ fn sections(app: &App) -> Vec<Section> {
     };
     appearance.row(translated(locale, "Theme"), detail, theme_picker);
     appearance.row(
+        translated(locale, "App icon"),
+        translated(
+            locale,
+            "Changes the window, taskbar, and tray icon. Exact dimensions: 512x512 px (PNG/WebP/SVG, 1:1 square) inside the app & on Linux; 256x256 px (.ico) in Windows shortcut Properties > Change Icon.",
+        ),
+        app_icon_picker,
+    );
+    appearance.row(
         translated(locale, "Font"),
         translated(
             locale,
@@ -1632,6 +1640,99 @@ fn theme_picker(ui: &mut egui::Ui, app: &mut App) {
 
 /// The website's page on writing a theme.
 const THEMES_GUIDE: &str = "https://zapfast.rocks/themes/";
+
+/// Selector for the app icon (8 built-in presets + custom file from computer + folder export).
+fn app_icon_picker(ui: &mut egui::Ui, app: &mut App) {
+    use crate::settings::AppIconChoice;
+    let palette = app.palette;
+    let locale = app.locale;
+    let current = app.settings.app_icon;
+    let choice_label =
+        |choice: AppIconChoice| crate::i18n::gettext(locale, choice.label()).into_owned();
+    ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+        ui.horizontal(|ui| {
+            let selected_label = choice_label(current);
+            let response = egui::ComboBox::from_id_salt("appearance_app_icon")
+                .selected_text(&selected_label)
+                .width(196.0_f32.min((ui.available_width() - 36.0).max(120.0)))
+                .height(340.0)
+                .show_ui(ui, |ui| {
+                    for choice in AppIconChoice::PRESETS {
+                        let is_selected = current == choice;
+                        let label = choice_label(choice);
+                        ui.horizontal(|ui| {
+                            let (thumb_rect, _) =
+                                ui.allocate_exact_size(egui::Vec2::splat(20.0), Sense::hover());
+                            paint_preset_icon_thumb(ui, choice, thumb_rect);
+                            if theme_option(ui, &palette, &label, is_selected) {
+                                app.actions.push(Action::SetAppIcon(choice));
+                            }
+                        });
+                    }
+                    if current == AppIconChoice::Custom {
+                        ui.separator();
+                        let _ = theme_option(
+                            ui,
+                            &palette,
+                            &choice_label(AppIconChoice::Custom),
+                            true,
+                        );
+                    }
+                });
+            theme::reveal_focus(&response.response);
+            let (mark_rect, _) = ui.allocate_exact_size(egui::Vec2::splat(26.0), Sense::hover());
+            theme::mark(ui, mark_rect.center(), 26.0);
+        });
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::Image),
+            &crate::i18n::gettext(locale, "Choose from computer…"),
+            false,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::PickCustomAppIcon);
+        }
+        if theme::soft_button(
+            ui,
+            &palette,
+            Some(Icon::ExternalLink),
+            &crate::i18n::gettext(locale, "Open icons folder"),
+            false,
+        )
+        .clicked()
+        {
+            app.actions.push(Action::OpenAppIconsFolder);
+        }
+    });
+}
+
+fn paint_preset_icon_thumb(
+    ui: &egui::Ui,
+    choice: crate::settings::AppIconChoice,
+    rect: egui::Rect,
+) {
+    let ctx = ui.ctx();
+    let pixels = (rect.width() * ctx.pixels_per_point()).round().clamp(16.0, 64.0) as usize;
+    let id = egui::Id::new(("app-icon-preset-thumb", choice as u8, pixels));
+    let texture = match ctx.data_mut(|data| data.get_temp::<egui::TextureHandle>(id)) {
+        Some(texture) => texture,
+        None => {
+            let rgba = crate::util::preset_icon_rgba(choice, pixels);
+            let image = egui::ColorImage::from_rgba_unmultiplied([pixels, pixels], &rgba);
+            let texture = ctx.load_texture(
+                format!("app-icon-preset-{}-{pixels}", choice as u8),
+                image,
+                egui::TextureOptions::LINEAR,
+            );
+            ctx.data_mut(|data| data.insert_temp(id, texture.clone()));
+            texture
+        }
+    };
+    let uv = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0));
+    ui.painter().image(texture.id(), rect, uv, egui::Color32::WHITE);
+}
 
 /// The interface language menu.
 fn font_picker(ui: &mut egui::Ui, app: &mut App) {

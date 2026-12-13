@@ -18,8 +18,43 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     );
 }
 
+/// Keyboard scrolling helper (`PageUp`, `PageDown`, `ArrowUp`, `ArrowDown`,
+/// `Home`, `End`) for scrollable cards and modal dialogs when no text input has focus.
+pub(super) fn apply_keyboard_scroll(ui: &mut egui::Ui, page_height: f32) {
+    if ui.ctx().wants_keyboard_input() {
+        return;
+    }
+    let step = (page_height * 0.82).max(120.0);
+    let line = 48.0;
+    let mut delta_y = 0.0_f32;
+    ui.ctx().input_mut(|input| {
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::PageDown) {
+            delta_y -= step;
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
+            delta_y += step;
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            delta_y -= line;
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            delta_y += line;
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+            delta_y -= 10_000.0;
+        }
+        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+            delta_y += 10_000.0;
+        }
+    });
+    if delta_y != 0.0 {
+        ui.scroll_with_delta(Vec2::new(0.0, delta_y));
+    }
+}
+
 /// The centred card of the linking and lock screens: the logo, the name,
-/// a line under it, and `body`.
+/// a line under it, and `body`. Automatically becomes vertically scrollable
+/// when the window is shorter than the card's content.
 pub(super) fn card(
     app: &mut App,
     ui: &mut egui::Ui,
@@ -35,14 +70,15 @@ pub(super) fn card(
             let top = theme::blend(palette.window, palette.accent, 0.10);
             super::widgets::paint_vertical_gradient(ui, rect, top, palette.window);
             let card_width = (460.0_f32.min(rect.width() - 24.0)).max(0.0);
-            // Center the card using its previous height. Its content determines
-            // the next frame's height.
+            let max_card_height = (rect.height() - 24.0).max(120.0);
+            // Center the card using its previous natural height; cap at the
+            // available viewport height and scroll inside when taller.
             let height_id = ui.id().with(format!("{salt}-card-height"));
             let known_height = ui
                 .ctx()
                 .data(|data| data.get_temp::<f32>(height_id))
                 .unwrap_or(560.0);
-            let card_height = (known_height.min(rect.height() - 24.0)).max(0.0);
+            let card_height = known_height.min(max_card_height).max(0.0);
             let card =
                 egui::Rect::from_center_size(rect.center(), Vec2::new(card_width, card_height));
             let mut card_ui = ui.new_child(
@@ -50,7 +86,9 @@ pub(super) fn card(
                     .max_rect(card)
                     .layout(Layout::top_down(Align::Center)),
             );
-            let shown = Frame::new()
+            let scroll_max = (max_card_height - 64.0).max(80.0);
+            let mut natural_height = known_height;
+            Frame::new()
                 .fill(palette.panel)
                 .stroke(Stroke::new(1.0, palette.outline))
                 .corner_radius(CornerRadius::same(theme::RADIUS + 8))
@@ -62,20 +100,40 @@ pub(super) fn card(
                     color: palette.shadow,
                 })
                 .show(&mut card_ui, |ui| {
-                    ui.set_width((card_width - 64.0).max(0.0));
-                    ui.spacing_mut().item_spacing.y = 8.0;
-                    let (logo, _) = ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
-                    theme::mark(ui, logo.center(), 64.0);
-                    ui.add_space(4.0);
-                    theme::text(ui, "ZapFast Plus", theme::bold(28.0), palette.text);
-                    theme::text(ui, tagline, theme::regular(14.5), palette.secondary);
-                    ui.add_space(16.0);
-                    body(app, ui);
+                    let inner_width = (card_width - 64.0).max(0.0);
+                    ui.set_width(inner_width);
+                    let scroll_out = egui::ScrollArea::vertical()
+                        .id_salt(format!("{salt}-scroll"))
+                        .max_height(scroll_max)
+                        .auto_shrink([false, true])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .show(ui, |ui| {
+                            apply_keyboard_scroll(ui, scroll_max);
+                            ui.with_layout(Layout::top_down(Align::Center), |ui| {
+                                ui.set_width(inner_width);
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                let (logo, _) =
+                                    ui.allocate_exact_size(Vec2::splat(64.0), egui::Sense::hover());
+                                theme::mark(ui, logo.center(), 64.0);
+                                ui.add_space(4.0);
+                                theme::text(ui, "ZapFast Plus", theme::bold(28.0), palette.text);
+                                theme::text(
+                                    ui,
+                                    tagline,
+                                    theme::regular(14.5),
+                                    palette.secondary,
+                                );
+                                ui.add_space(16.0);
+                                body(app, ui);
+                            });
+                        });
+                    natural_height = scroll_out.content_size.y + 64.0;
                 });
-            let height = shown.response.rect.height();
-            if (height - known_height).abs() > 2.0 {
+            if (natural_height - known_height).abs() > 2.0 {
                 ui.ctx()
-                    .data_mut(|data| data.insert_temp(height_id, height.round()));
+                    .data_mut(|data| data.insert_temp(height_id, natural_height.round()));
                 ui.ctx().request_repaint();
             }
         });
@@ -211,44 +269,11 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .on_hover_text(crate::i18n::gettext(
                     locale,
-                    "Sets a mobile profile (Android, iOS, or Business) at registration so WhatsApp delivers live view-once media keys.",
+                    "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably.",
                 ));
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
-            }
-            if app.settings.gb.view_once_android_pairing {
-                let current = app.settings.gb.effective_view_once_pairing_profile();
-                let rows = [
-                    [
-                        crate::gb::ViewOncePairingProfile::AndroidBaileys,
-                        crate::gb::ViewOncePairingProfile::AndroidWeb,
-                    ],
-                    [
-                        crate::gb::ViewOncePairingProfile::Ios,
-                        crate::gb::ViewOncePairingProfile::Business,
-                    ],
-                ];
-                for row in rows {
-                    let gap = 6.0;
-                    let width = theme::soft_button_width(ui, row[0].label(), false)
-                        + gap
-                        + theme::soft_button_width(ui, row[1].label(), false);
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = gap;
-                        ui.add_space(((ui.available_width() - width) / 2.0).max(0.0));
-                        for profile in row {
-                            let selected = current == profile;
-                            let resp =
-                                theme::soft_button(ui, &palette, None, profile.label(), selected)
-                                    .on_hover_text(crate::i18n::gettext(locale, profile.hint()));
-                            if resp.clicked() && !selected {
-                                app.settings.gb.set_view_once_pairing_profile(profile);
-                                app.actions.push(Action::GbSyncSettings);
-                            }
-                        }
-                    });
-                }
             }
         }
     }
