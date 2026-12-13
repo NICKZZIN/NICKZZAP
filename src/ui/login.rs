@@ -19,11 +19,9 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// Keyboard scrolling helper (`PageUp`, `PageDown`, `ArrowUp`, `ArrowDown`,
-/// `Home`, `End`) for scrollable cards and modal dialogs when no text input has focus.
+/// `Home`, `End`) for scrollable cards and modal dialogs.
 pub(super) fn apply_keyboard_scroll(ui: &mut egui::Ui, page_height: f32) {
-    if ui.ctx().wants_keyboard_input() {
-        return;
-    }
+    let wants_kb = ui.ctx().egui_wants_keyboard_input();
     let step = (page_height * 0.82).max(120.0);
     let line = 48.0;
     let mut delta_y = 0.0_f32;
@@ -34,17 +32,19 @@ pub(super) fn apply_keyboard_scroll(ui: &mut egui::Ui, page_height: f32) {
         if input.consume_key(egui::Modifiers::NONE, egui::Key::PageUp) {
             delta_y += step;
         }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
-            delta_y -= line;
-        }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
-            delta_y += line;
-        }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
-            delta_y -= 10_000.0;
-        }
-        if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
-            delta_y += 10_000.0;
+        if !wants_kb {
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+                delta_y -= line;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+                delta_y += line;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                delta_y -= 10_000.0;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                delta_y += 10_000.0;
+            }
         }
     });
     if delta_y != 0.0 {

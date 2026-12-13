@@ -1584,7 +1584,6 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
         .id_salt("sticker-maker-scroll")
         .max_height(max_scroll_height)
         .auto_shrink([false, true])
-        .drag_to_scroll(false)
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             super::login::apply_keyboard_scroll(ui, max_scroll_height);

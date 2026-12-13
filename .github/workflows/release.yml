@@ -319,6 +319,7 @@ jobs:
     name: GitHub release
     needs: [release-source, build, linux-packages, flatpak]
     if: >-
+      always() &&
       !cancelled() &&
       needs.release-source.result == 'success' &&
       needs.build.result == 'success' &&
