@@ -906,8 +906,8 @@ fn app_version() -> wa::device_props::AppVersion {
 
 /// Device properties sent during registration/pairing.
 /// Works alongside [`client_profile_for_pairing`]: when View-Once pairing
-/// compatibility is enabled, uses the verified active companion `SMB_ANDROID`
-/// profile (`os = "Android"`, `PlatformType::ANDROID_PHONE`).
+/// compatibility is enabled, both profiles register as an Android phone
+/// (`os = "Android"`, `PlatformType::ANDROID_PHONE`, the real app version).
 fn device_props_override(
     android_pairing: bool,
     _profile: crate::gb::ViewOncePairingProfile,
@@ -927,21 +927,33 @@ fn device_props_override(
 
 /// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
 /// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
-/// recorded at registration time. Uses the verified active `SMB_ANDROID` companion
-/// profile (`include_web_info = true`, `passive_login = false`) so both QR and
-/// phone-code pairing connect stably and sync chats immediately.
+/// recorded at registration time, and the phone only links a companion whose
+/// platform matches its own app: `ANDROID` for personal WhatsApp (Baileys'
+/// `Browsers.android` shape, without `web_info`), `SMB_ANDROID` with `web_info`
+/// for WhatsApp Business. Both keep `passive_login = false`, as WhatsApp Web
+/// and Baileys log in, so the server delivers queued messages on connect.
 fn client_profile_for_pairing(
     android_pairing: bool,
-    _profile: crate::gb::ViewOncePairingProfile,
+    profile: crate::gb::ViewOncePairingProfile,
 ) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
+    use crate::gb::ViewOncePairingProfile as Profile;
     use whatsapp_rust::wacore::client_profile::ClientProfile;
 
     if !android_pairing {
         return None;
     }
     let mut out = ClientProfile::web();
-    out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
-    out.include_web_info = true;
+    match profile {
+        Profile::Android => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+            out.os_version = "0.1".to_owned();
+            out.include_web_info = false;
+        }
+        Profile::Business => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
+            out.include_web_info = true;
+        }
+    }
     out.passive_login = false;
     Some(out)
 }
@@ -22413,16 +22425,18 @@ mod tests {
         assert_eq!(desktop.require_full_sync, None);
         assert!(desktop.history_sync_config.is_none());
 
-        // Verified active companion SMB_ANDROID override.
-        let biz = device_props_override(true, Profile::Business);
-        assert_eq!(biz.os.as_deref(), Some("Android"));
-        assert_eq!(
-            biz.platform_type,
-            Some(wa::device_props::PlatformType::ANDROID_PHONE)
-        );
-        assert_eq!(biz.version, Some(app_version()));
-        assert_eq!(biz.require_full_sync, None);
-        assert!(biz.history_sync_config.is_none());
+        // Both Android-phone profiles share the same DeviceProps.
+        for profile in Profile::ALL {
+            let props = device_props_override(true, profile);
+            assert_eq!(props.os.as_deref(), Some("Android"), "{profile:?}");
+            assert_eq!(
+                props.platform_type,
+                Some(wa::device_props::PlatformType::ANDROID_PHONE)
+            );
+            assert_eq!(props.version, Some(app_version()));
+            assert_eq!(props.require_full_sync, None);
+            assert!(props.history_sync_config.is_none());
+        }
     }
 
     #[test]
@@ -22477,7 +22491,7 @@ mod tests {
         let web_login = build_device(false, Profile::Business, true).get_client_payload();
         assert_eq!(web_login.passive, Some(false));
 
-        // 1. Verified SMB_ANDROID active companion profile
+        // 1. WhatsApp Business: SMB_ANDROID with web_info.
         let biz_cp = client_profile_for_pairing(true, Profile::Business).expect("biz profile");
         assert_eq!(
             biz_cp.user_agent_platform,
@@ -22534,6 +22548,42 @@ mod tests {
             "Business login payload must stay byte-for-byte identical"
         );
         assert_eq!(new_device.get_client_payload().passive, Some(false));
+
+        // 2. Personal WhatsApp: ANDROID without web_info, same DeviceProps, active login.
+        let android_cp =
+            client_profile_for_pairing(true, Profile::Android).expect("android profile");
+        assert_eq!(
+            android_cp.user_agent_platform,
+            wa::client_payload::user_agent::Platform::ANDROID
+        );
+        assert!(!android_cp.include_web_info);
+        assert_eq!(android_cp.os_version, "0.1");
+        assert!(!android_cp.passive_login);
+        assert!(android_cp.phone_id.is_none());
+
+        let android_reg = build_device(true, Profile::Android, false).get_client_payload();
+        assert_eq!(
+            android_reg.user_agent.as_option().and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
+        );
+        assert!(android_reg.web_info.is_unset());
+        let android_props = decode_props(&android_reg);
+        assert_eq!(android_props.os.as_deref(), Some("Android"));
+        assert_eq!(
+            android_props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+        assert_eq!(android_props.require_full_sync, Some(false));
+        let android_login = build_device(true, Profile::Android, true).get_client_payload();
+        assert_eq!(
+            android_login
+                .user_agent
+                .as_option()
+                .and_then(|ua| ua.platform),
+            Some(wa::client_payload::user_agent::Platform::ANDROID)
+        );
+        assert!(android_login.web_info.is_unset());
+        assert_eq!(android_login.passive, Some(false));
     }
 
     #[tokio::test]

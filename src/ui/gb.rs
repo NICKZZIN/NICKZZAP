@@ -189,7 +189,7 @@ fn privacy_section(app: &App) -> Section {
         gettext(locale, "View-once compatible pairing (mobile mode)").into_owned(),
         gettext(
             locale,
-            "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably via QR code or phone code. Changing it after pairing requires unlinking and re-pairing.",
+            "Registers as an Android phone so WhatsApp delivers live view-once media keys, via QR code or phone code. Choose the app your phone runs. Changing it after pairing requires unlinking and re-pairing.",
         )
         .into_owned(),
         move |ui, app| {
@@ -199,6 +199,27 @@ fn privacy_section(app: &App) -> Section {
                 |g| g.view_once_android_pairing,
                 |g, v| g.view_once_android_pairing = v,
             );
+            if app.settings.gb.view_once_android_pairing {
+                ui.add_space(6.0);
+                let current = app.settings.gb.effective_view_once_pairing_profile();
+                egui::ComboBox::from_id_salt("gb-view-once-pairing-profile")
+                    .selected_text(gettext(app.locale, current.label()))
+                    .width(180.0)
+                    .show_ui(ui, |ui| {
+                        for profile in crate::gb::ViewOncePairingProfile::ALL {
+                            let resp = ui
+                                .selectable_label(
+                                    current == profile,
+                                    gettext(app.locale, profile.label()),
+                                )
+                                .on_hover_text(gettext(app.locale, profile.hint()));
+                            if resp.clicked() && current != profile {
+                                app.settings.gb.set_view_once_pairing_profile(profile);
+                                app.actions.push(Action::GbSyncSettings);
+                            }
+                        }
+                    });
+            }
             if linked {
                 ui.add_space(6.0);
                 if theme::soft_button(

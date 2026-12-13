@@ -269,11 +269,27 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .on_hover_text(crate::i18n::gettext(
                     locale,
-                    "Uses the verified active companion profile during registration so WhatsApp delivers live view-once media keys stably.",
+                    "Registers as an Android phone so WhatsApp delivers live view-once media keys. Choose the app your phone runs.",
                 ));
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
+            }
+            if android_pairing {
+                let current = app.settings.gb.effective_view_once_pairing_profile();
+                ui.horizontal(|ui| {
+                    for profile in crate::gb::ViewOncePairingProfile::ALL {
+                        let text = crate::i18n::gettext(locale, profile.label());
+                        let label = egui::RichText::new(text).font(theme::regular(12.0));
+                        let resp = ui
+                            .selectable_label(current == profile, label)
+                            .on_hover_text(crate::i18n::gettext(locale, profile.hint()));
+                        if resp.clicked() && current != profile {
+                            app.settings.gb.set_view_once_pairing_profile(profile);
+                            app.actions.push(Action::GbSyncSettings);
+                        }
+                    }
+                });
             }
         }
     }
