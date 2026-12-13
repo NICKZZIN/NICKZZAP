@@ -144,14 +144,14 @@ pub struct StatusEntry {
 ///
 /// The phone refuses a companion whose platform does not match its own app:
 /// personal WhatsApp rejects `SMB_ANDROID` ("Can't link to WhatsApp Business"),
-/// and WhatsApp Business rejects plain `ANDROID`. Both profiles send the same
-/// login shape as WhatsApp Web and Baileys (`passive = false`, no rotating
-/// `phone_id`, real app version, library-derived QR client type `,1`), and
-/// differ only in the user-agent platform.
+/// and WhatsApp Business rejects plain `ANDROID`. Both profiles keep the
+/// WhatsApp Web companion shape (`web_info = WEB_BROWSER`, `passive = false`,
+/// no rotating `phone_id`, real app version, library-derived QR client type
+/// `,1`) and differ only in the user-agent platform.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewOncePairingProfile {
-    /// Personal WhatsApp on Android (`Platform::ANDROID`, no `web_info`,
+    /// Personal WhatsApp on Android (`Platform::ANDROID`, `web_info = WEB_BROWSER`,
     /// `passive_login = false`, `DeviceProps(os="Android", app_version, ANDROID_PHONE)`).
     #[default]
     #[serde(alias = "android_baileys", alias = "android_web", alias = "ios")]

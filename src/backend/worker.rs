@@ -928,10 +928,11 @@ fn device_props_override(
 /// Noise-handshake `ClientProfile` override applied before `bot.spawn()`.
 /// WhatsApp gates live View-Once `<enc>` delivery on `ClientPayload.user_agent.platform`
 /// recorded at registration time, and the phone only links a companion whose
-/// platform matches its own app: `ANDROID` for personal WhatsApp (Baileys'
-/// `Browsers.android` shape, without `web_info`), `SMB_ANDROID` with `web_info`
-/// for WhatsApp Business. Both keep `passive_login = false`, as WhatsApp Web
-/// and Baileys log in, so the server delivers queued messages on connect.
+/// platform matches its own app: `ANDROID` for personal WhatsApp, `SMB_ANDROID`
+/// for WhatsApp Business. Everything else stays the WhatsApp Web companion
+/// shape (`web_info = WEB_BROWSER`, default `os_version`, `passive_login =
+/// false`): a login without `web_info` is taken for a native Android client,
+/// and the server unlinks it right after pairing.
 fn client_profile_for_pairing(
     android_pairing: bool,
     profile: crate::gb::ViewOncePairingProfile,
@@ -943,17 +944,11 @@ fn client_profile_for_pairing(
         return None;
     }
     let mut out = ClientProfile::web();
-    match profile {
-        Profile::Android => {
-            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
-            out.os_version = "0.1".to_owned();
-            out.include_web_info = false;
-        }
-        Profile::Business => {
-            out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
-            out.include_web_info = true;
-        }
-    }
+    out.user_agent_platform = match profile {
+        Profile::Android => wa::client_payload::user_agent::Platform::ANDROID,
+        Profile::Business => wa::client_payload::user_agent::Platform::SMB_ANDROID,
+    };
+    out.include_web_info = true;
     out.passive_login = false;
     Some(out)
 }
@@ -22549,15 +22544,17 @@ mod tests {
         );
         assert_eq!(new_device.get_client_payload().passive, Some(false));
 
-        // 2. Personal WhatsApp: ANDROID without web_info, same DeviceProps, active login.
+        // 2. Personal WhatsApp: the Business shape with only the platform changed.
         let android_cp =
             client_profile_for_pairing(true, Profile::Android).expect("android profile");
         assert_eq!(
             android_cp.user_agent_platform,
             wa::client_payload::user_agent::Platform::ANDROID
         );
-        assert!(!android_cp.include_web_info);
-        assert_eq!(android_cp.os_version, "0.1");
+        assert!(android_cp.include_web_info);
+        assert_eq!(android_cp.web_sub_platform, WebSubPlatform::WEB_BROWSER);
+        assert_eq!(android_cp.device, web_defaults.device);
+        assert_eq!(android_cp.os_version, web_defaults.os_version);
         assert!(!android_cp.passive_login);
         assert!(android_cp.phone_id.is_none());
 
@@ -22566,7 +22563,13 @@ mod tests {
             android_reg.user_agent.as_option().and_then(|ua| ua.platform),
             Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
-        assert!(android_reg.web_info.is_unset());
+        assert_eq!(
+            android_reg
+                .web_info
+                .as_option()
+                .and_then(|info| info.web_sub_platform),
+            Some(WebSubPlatform::WEB_BROWSER)
+        );
         let android_props = decode_props(&android_reg);
         assert_eq!(android_props.os.as_deref(), Some("Android"));
         assert_eq!(
@@ -22582,7 +22585,7 @@ mod tests {
                 .and_then(|ua| ua.platform),
             Some(wa::client_payload::user_agent::Platform::ANDROID)
         );
-        assert!(android_login.web_info.is_unset());
+        assert!(android_login.web_info.is_set());
         assert_eq!(android_login.passive, Some(false));
     }
 
