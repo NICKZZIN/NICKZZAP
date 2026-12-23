@@ -717,12 +717,11 @@ fn decode_mp4_from<R: std::io::Read + std::io::Seek>(
     Some(Decoded { frames })
 }
 
+type Mp4Frames = (u32, u32, f32, Vec<(image::RgbaImage, u32)>);
+
 /// Decodes up to `max_frames` RGBA frames and delays (in ms) from an H.264 MP4
 /// buffer in memory, along with its dimensions and total duration in seconds.
-pub(crate) fn decode_mp4_rgba(
-    bytes: &[u8],
-    max_frames: usize,
-) -> Option<(u32, u32, f32, Vec<(image::RgbaImage, u32)>)> {
+pub(crate) fn decode_mp4_rgba(bytes: &[u8], max_frames: usize) -> Option<Mp4Frames> {
     let size = bytes.len() as u64;
     let mp4 = mp4::Mp4Reader::read_header(std::io::Cursor::new(bytes), size).ok()?;
     let track = mp4

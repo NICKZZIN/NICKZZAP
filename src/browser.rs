@@ -828,7 +828,7 @@ fn title_from_url(url: &str) -> String {
     if let Ok(parsed) = reqwest::Url::parse(url) {
         if let Some(last) = parsed
             .path_segments()
-            .and_then(|segs| segs.filter(|s| !s.is_empty()).next_back())
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()))
             && !last.is_empty()
         {
             if let Some(host) = parsed.host_str() {
@@ -1505,10 +1505,8 @@ pub fn parse_html(base_url: &str, html: &str) -> BrowserPage {
                     ActiveBlock::Paragraph => {
                         flush_block(&mut active, &mut spans, &mut text_buf, &mut blocks);
                     }
-                    ActiveBlock::Quote => {
-                        if !text_buf.is_empty() && !text_buf.ends_with("\n\n") {
-                            text_buf.push_str("\n\n");
-                        }
+                    ActiveBlock::Quote if !text_buf.is_empty() && !text_buf.ends_with("\n\n") => {
+                        text_buf.push_str("\n\n");
                     }
                     _ => {}
                 },
@@ -1624,7 +1622,7 @@ fn current_link(stack: &[Option<String>]) -> Option<String> {
     stack.iter().rev().find_map(|entry| entry.clone())
 }
 
-fn append_space_if_needed(spans: &mut Vec<TextSpan>) {
+fn append_space_if_needed(spans: &mut [TextSpan]) {
     if let Some(last) = spans.last_mut()
         && !last.text.is_empty()
         && !last.text.ends_with(' ')

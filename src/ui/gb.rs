@@ -184,20 +184,35 @@ fn privacy_section(app: &App) -> Section {
         },
     );
 
+    let linked = app.is_linked();
     s.row(
         gettext(locale, "View-once compatible pairing (mobile mode)").into_owned(),
         gettext(
             locale,
-            "Links safely as a standard desktop companion (QR code or phone code, personal WhatsApp or Business) and automatically upgrades the active login session so live view-once media keys arrive. Toggling takes effect immediately without unlinking.",
+            "Optional: pairs new sessions with an Android companion profile for live view-once media keys (falling back automatically to safe Desktop Web mode if refused). Leave off for maximum account safety. Active sessions keep the identity they were linked with until unlinked.",
         )
         .into_owned(),
-        |ui, app| {
+        move |ui, app| {
             gb_switch(
                 ui,
                 app,
                 |g| g.view_once_android_pairing,
                 |g, v| g.view_once_android_pairing = v,
             );
+            if linked {
+                ui.add_space(6.0);
+                if theme::soft_button(
+                    ui,
+                    &palette,
+                    Some(Icon::Smartphone),
+                    &gettext(app.locale, "Unlink to re-pair…"),
+                    false,
+                )
+                .clicked()
+                {
+                    app.actions.push(Action::ShowDialog(Dialog::ConfirmUnlink));
+                }
+            }
         },
     );
 
@@ -2168,7 +2183,7 @@ fn status_audience_controls(
                 name.to_lowercase().contains(&query) || id.to_lowercase().contains(&query)
             });
         }
-        candidates.sort_by(|a, b| a.1.to_lowercase().cmp(&b.1.to_lowercase()));
+        candidates.sort_by_key(|a| a.1.to_lowercase());
         Frame::new()
             .fill(palette.panel)
             .stroke(Stroke::new(1.0, palette.outline))
@@ -2754,7 +2769,7 @@ pub fn show_statuses_fullscreen(app: &mut App, ctx: &egui::Context) {
                     let seg_gap = 5.0;
                     let seg_w = (content_w - seg_gap * (seg_count.saturating_sub(1) as f32))
                         / seg_count as f32;
-                    for seg in 0..seg_count {
+                    for (seg, status) in contact_list.iter().enumerate().take(seg_count) {
                         let x = content_x + seg as f32 * (seg_w + seg_gap);
                         let seg_rect = Rect::from_min_size(pos2(x, bar_y), vec2(seg_w, 3.5));
                         ui.painter()
@@ -2777,7 +2792,7 @@ pub fn show_statuses_fullscreen(app: &mut App, ctx: &egui::Context) {
                             Sense::click(),
                         );
                         if hit.clicked() {
-                            select_status(app, contact_list[seg].id.clone());
+                            select_status(app, status.id.clone());
                         }
                     }
 

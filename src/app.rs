@@ -3973,6 +3973,21 @@ impl App {
                 }
             }
             Event::Link(status) => self.handle_link(status, live),
+            Event::ViewOncePairingFallback => {
+                self.settings.gb.view_once_android_pairing = false;
+                self.mark_settings_dirty();
+                let cfg = self.settings.gb.worker_config_for(&self.account().id);
+                self.backend.send(Command::SetGbConfig(cfg));
+                if live {
+                    self.toast_error(
+                        crate::i18n::gettext(
+                            self.locale,
+                            "WhatsApp refused mobile View-Once pairing on this account; switched automatically to safe Desktop Web mode.",
+                        )
+                        .into_owned(),
+                    );
+                }
+            }
             Event::Me {
                 id,
                 lid,
@@ -8063,7 +8078,7 @@ impl App {
             return;
         }
         self.inspect_update();
-        if matches!(self.update_support, Some(Ok(_))) {
+        if matches!(self.update_support, Some(Ok(_))) || self.update_distro_plan.is_some() {
             self.download_update();
         }
     }
@@ -12442,6 +12457,7 @@ impl App {
                         "Enter the phone number with its country code, using digits only",
                     );
                 } else {
+                    self.dialog = None;
                     self.backend.send(Command::PairWithPhone(digits));
                 }
             }
@@ -12517,6 +12533,10 @@ impl App {
                 self.mark_settings_dirty();
             }
             Action::Reconnect => self.backend.send(Command::Reconnect),
+            Action::CancelPhonePairing => {
+                self.dialog = None;
+                self.backend.send(Command::Relink);
+            }
             Action::StartOverArchive => {
                 self.dialog = None;
                 self.backend.send(Command::StartOverArchive);
@@ -22186,7 +22206,7 @@ mod tests {
         app.apply_backend_event(
             Event::UpdateAvailable {
                 version: "0.23.0".into(),
-                url: "https://github.com/lucasapolinarioo/zapfast-plus/releases/tag/v0.23.0".into(),
+                url: "https://github.com/NICKZZIN/NICKZZAP/releases/tag/v0.23.0".into(),
             },
             true,
         );
@@ -22198,7 +22218,7 @@ mod tests {
         app.apply_backend_event(
             Event::UpdateAvailable {
                 version: "0.23.0".into(),
-                url: "https://github.com/lucasapolinarioo/zapfast-plus/releases/tag/v0.23.0".into(),
+                url: "https://github.com/NICKZZIN/NICKZZAP/releases/tag/v0.23.0".into(),
             },
             true,
         );
@@ -22207,7 +22227,7 @@ mod tests {
         app.apply_backend_event(
             Event::UpdateAvailable {
                 version: "0.24.0".into(),
-                url: "https://github.com/lucasapolinarioo/zapfast-plus/releases/tag/v0.24.0".into(),
+                url: "https://github.com/NICKZZIN/NICKZZAP/releases/tag/v0.24.0".into(),
             },
             true,
         );
@@ -29611,20 +29631,20 @@ mod tests {
             }
         ));
 
-        let assert_flushes =
-            |app: &mut App,
-             commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
-             label: &str,
-             trigger: Box<dyn FnOnce(&mut App, &egui::Context)>| {
-                app.gb.pending_read_receipts.insert(chat.into());
-                trigger(app, &ctx);
-                let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
-                assert!(
-                    sent.iter()
-                        .any(|c| matches!(c, Command::FlushDeferredReceipts(c_id) if c_id == chat)),
-                    "{label}: expected Command::FlushDeferredReceipts, got {sent:?}"
-                );
-            };
+        type Trigger = Box<dyn FnOnce(&mut App, &egui::Context)>;
+        let assert_flushes = |app: &mut App,
+                              commands: &mut tokio::sync::mpsc::UnboundedReceiver<Command>,
+                              label: &str,
+                              trigger: Trigger| {
+            app.gb.pending_read_receipts.insert(chat.into());
+            trigger(app, &ctx);
+            let sent: Vec<_> = std::iter::from_fn(|| commands.try_recv().ok()).collect();
+            assert!(
+                sent.iter()
+                    .any(|c| matches!(c, Command::FlushDeferredReceipts(c_id) if c_id == chat)),
+                "{label}: expected Command::FlushDeferredReceipts, got {sent:?}"
+            );
+        };
 
         // Text
         assert_flushes(

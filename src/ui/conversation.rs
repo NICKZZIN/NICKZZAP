@@ -66,6 +66,12 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
         empty(app, ui);
         return;
     };
+    // A wide header or quoted draft can grow egui's parent rect. Keep the
+    // composer and message viewport inside the original conversation bounds.
+    let right = ui
+        .available_rect_before_wrap()
+        .right()
+        .min(ui.clip_rect().right());
     if reviewing_attachments(app, &chat) {
         ui.painter()
             .rect_filled(ui.available_rect_before_wrap(), 0.0, app.palette.surface);
@@ -97,12 +103,16 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
             })
             .inner;
         let review = attachment_review(app, ui, &chat);
+        ui.set_max_width((right - ui.cursor().left()).max(0.0));
         composer(app, ui, &chat, review);
         if review.is_some() {
             super::attachment_preview::show(app, ui);
             return;
         }
-        let list = ui.available_rect_before_wrap().with_min_y(bar.top());
+        let list = ui
+            .available_rect_before_wrap()
+            .with_min_y(bar.top())
+            .with_max_x(right);
         ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
             messages(app, ui, &chat, bar.height());
         });
@@ -115,11 +125,15 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
     super::voice_bar::show(app, ui);
     pin_banner(app, ui, &chat);
     let review = attachment_review(app, ui, &chat);
+    ui.set_max_width((right - ui.cursor().left()).max(0.0));
     composer(app, ui, &chat, review);
     if review.is_some() {
         super::attachment_preview::show(app, ui);
     } else {
-        messages(app, ui, &chat, 0.0);
+        let list = ui.available_rect_before_wrap().with_max_x(right);
+        ui.scope_builder(egui::UiBuilder::new().max_rect(list), |ui| {
+            messages(app, ui, &chat, 0.0)
+        });
     }
     // Over the messages, which scroll under the header.
     widgets::paint_shadow_below(

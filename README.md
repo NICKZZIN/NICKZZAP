@@ -57,7 +57,7 @@ All extra controls live under the GB sections in Settings and in chat/message co
 - Send read receipts only after replying in a chat
 - Anti-delete messages (keeps local copy when a sender revokes a message and marks the bubble)
 - Anti-delete status (retains captured status updates locally even if revoked)
-- View-Once preservation: automatically decrypts and caches incoming view-once photos, videos, and voice notes locally when media keys arrive, with unlimited replay, one-click Save as, suppressed played receipts, and an optional click-to-reveal mask. Preserved View-Once files are stored unencrypted at rest in the local media cache (under the user's app data directory) and indexed in the local SQLite archive; users can permanently remove them by deleting the message locally, clearing the media cache in **Settings > Storage**, or removing the local data/cache folder.
+- View-Once preservation encrypts newly downloaded photos, videos and voice notes (up to 128 MiB each) with a separate OS keyring key per account cache. Playback needs that key. Save As writes a normal, unencrypted copy. Clear older plaintext caches under **Settings > Storage**. Existing files are not migrated automatically.
 - Opt-in Android pairing mode for View-Once compatibility (desktop-only): ZapFast Plus is a desktop application for Linux, Windows, and macOS only (there is no native Android app). This option changes the desktop companion's session registration profile (`ClientProfile::android("13")` / `smb_android("13")` and `PlatformType::ANDROID_PHONE`) so WhatsApp delivers live View-Once media keys to the desktop client (requires unlinking and scanning the QR code again).
 - Anonymous status viewing (suppresses status read receipts)
 - Screen privacy blur mode (`Ctrl+Shift+B`) for the chat list, with an optional toggle to blur open message bubbles until hovered
@@ -84,6 +84,7 @@ All extra controls live under the GB sections in Settings and in chat/message co
 - Selective message cleanup (filter archived messages by chat, media type, and age with starred/pinned exclusions, impact preview, and optional cached media removal)
 - Integrated HTTP/HTTPS link browser/reader in pure Rust with history navigation, address bar, clickable links, inline images, and open-externally control
 - Advanced group management (member search and role filters, Creator badge, copy list and CSV export, one-click `@all` and `@admins` mentions, bulk admin actions, join request approval/rejection, and inline invite QR code preview)
+- Since 0.27.1, password-protected backups and transfers encrypt the database with SQLCipher and included media, thumbnails, stickers and status files with ZIP AES-256. The manifest, account metadata, entry names and sizes remain visible. Unprotected backups expose ordinary files and omit the protected View-Once cache. Earlier bundles retain their original protection. Recreate them to protect media. Use 0.27.1 or newer for new bundles. Restored ordinary media is plaintext on disk.
 - Local backup and restore via SQLCipher-safe `.zfbackup` archives and encrypted device-to-device history transfer via `.zftransfer` bundles (idempotent merge and media path remapping without ever copying `session.db`)
 
 ### Media, audio, stickers, and status

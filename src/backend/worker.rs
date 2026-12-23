@@ -36,7 +36,7 @@ use whatsapp_rust::wacore::history_sync::{HistorySyncStream, MAX_DECOMPRESSED};
 use whatsapp_rust::wacore::iq::abprops;
 use whatsapp_rust::wacore::store::DevicePropsOverride;
 use whatsapp_rust::wacore_binary::jid::JidExt;
-use whatsapp_rust::waproto::buffa::Message as _;
+use whatsapp_rust::waproto::protobuf::Message as _;
 use whatsapp_rust::{
     Interception, InterceptorHandle, MediaRetryResult, MediaReuploadRequest, StanzaInterceptor,
 };
@@ -904,63 +904,55 @@ fn app_version() -> wa::device_props::AppVersion {
     }
 }
 
-/// Post-pair stabilization window before switching the login `ClientProfile`
-/// from standard Web (`Platform::WEB`) to Android (`Platform::ANDROID`) for
-/// live View-Once media delivery. Staying past WhatsApp's 30 s connection
-/// stability window (`STABLE_CONNECTION_RESET`) and waiting for initial sync
-/// avoids flipping platforms mid-pairing (Guarda H3).
-const POST_PAIR_VIEW_ONCE_UPGRADE_DELAY: Duration = Duration::from_secs(45);
-const POST_PAIR_VIEW_ONCE_RETRY_DELAY: Duration = Duration::from_secs(15);
+/// Archive metadata key recording whether the linked session was paired in
+/// opt-in mobile View-Once mode (`"1"`) or standard Desktop Web mode (`"0"`).
+/// Reading this on startup guarantees an already-linked session never flips
+/// platforms across restarts or settings changes.
+const PAIRED_VIEW_ONCE_META_KEY: &str = "paired_view_once_android";
 
-/// Device properties sent during registration/pairing.
+/// Window after a fresh opt-in mobile View-Once pairing during which a `401`
+/// rejection automatically switches back to safe Desktop Web mode.
+const FRESH_PAIR_FALLBACK_WINDOW: Duration = Duration::from_secs(30);
+
+/// Device properties sent during registration/pairing (`DeviceProps` is only
+/// transmitted while unlinked).
 ///
-/// Registration always announces a genuine desktop companion (`DESKTOP`,
-/// `os = device_name()`, `app_version()`): both personal WhatsApp and WhatsApp
-/// Business accept QR code and phone-number pairing reliably, and WhatsApp does
-/// not revoke the link with post-pair `401 device_removed`.
-fn device_props_override() -> DevicePropsOverride {
+/// By default (`android_pairing == false`), announces a genuine desktop
+/// companion (`DESKTOP`, `os = device_name()`, `app_version()`). When the
+/// optional View-Once pairing mode is explicitly enabled, registers from the
+/// start as `ANDROID_PHONE` and keeps that identity immutable for the entire
+/// lifetime of the linked session.
+fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
+    if !android_pairing {
+        return DevicePropsOverride::new()
+            .with_os(device_name())
+            .with_version(app_version())
+            .with_platform_type(wa::device_props::PlatformType::DESKTOP);
+    }
     DevicePropsOverride::new()
-        .with_os(device_name())
+        .with_os("Android")
         .with_version(app_version())
-        .with_platform_type(wa::device_props::PlatformType::DESKTOP)
+        .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
 }
 
-/// Builds the login `ClientProfile` for an already-linked session.
+/// Selects the immutable `ClientProfile` for a session.
 ///
-/// WhatsApp strips live View-Once `<enc>` media keys (`view_once_unavailable_fanout`)
-/// when the active login session presents `Platform::WEB`, and delivers them
-/// when an already-registered session logs in with `Platform::ANDROID` and no
-/// `web_info`. Uses a realistic Android 16 phone fingerprint (`Google Pixel 9`)
-/// instead of `Desktop` / `0.1.0`.
-fn view_once_login_profile(enabled: bool) -> whatsapp_rust::wacore::client_profile::ClientProfile {
+/// Never changes after pairing: switching an already-registered `WEB/DESKTOP`
+/// companion to `ANDROID` triggers WhatsApp's anti-hijack mass-unlink of all
+/// devices on the account. Standard mode returns `None` (`ClientProfile::web()`).
+fn client_profile_for_session(
+    android_pairing: bool,
+) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
     use whatsapp_rust::wacore::client_profile::ClientProfile;
 
-    if !enabled {
-        return ClientProfile::web();
-    }
-    let mut out = ClientProfile::android("16");
-    out.manufacturer = "Google".to_owned();
-    out.device = "Pixel 9".to_owned();
-    out.include_web_info = false;
-    out.passive_login = false;
-    out
-}
-
-/// Selects the startup `ClientProfile` before `bot.spawn()`.
-///
-/// Enforces Guarda H3: while `store_unlinked` is `true` (fresh pairing and its
-/// immediate `515` post-pair reconnect), keep `None` (`ClientProfile::web()`)
-/// so registration and initial bootstrap complete as standard Web. Only an
-/// already-persisted linked session (`!store_unlinked`) starts directly with
-/// the Android View-Once login profile.
-fn client_profile_for_startup(
-    view_once_enabled: bool,
-    store_unlinked: bool,
-) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
-    if !view_once_enabled || store_unlinked {
+    if !android_pairing {
         return None;
     }
-    Some(view_once_login_profile(true))
+    let mut out = ClientProfile::web();
+    out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+    out.include_web_info = true;
+    out.passive_login = false;
+    Some(out)
 }
 
 /// Builds the QR payload displayed on the login screen, keeping the native
@@ -998,6 +990,18 @@ fn allowlisted_conflict_type(raw: Option<&str>) -> &'static str {
         Some("replaced") => "replaced",
         Some(_) => "other",
     }
+}
+
+/// Whether `info` is the conflict-free `<stream:error code="516">` WhatsApp
+/// uses to close the registration socket right after `<pair-success>` so the
+/// newly linked companion reconnects and logs in with its saved credentials.
+fn retry_fresh_pair_516(info: &wa_events::LoggedOut) -> bool {
+    !info.on_connect
+        && info.raw.as_ref().is_some_and(|raw| {
+            raw.tag.as_ref() == "stream:error"
+                && raw.attrs().optional_string("code").as_deref() == Some("516")
+                && raw.get_optional_child("conflict").is_none()
+        })
 }
 
 /// Privacy-safe summary of a `LoggedOut` event's wire stanza (no JIDs, tokens,
@@ -1266,9 +1270,9 @@ pub async fn run(
         client: None,
         handle: None,
         pairing_raw_lease: None,
-        view_once_upgrade_pending: false,
         view_once_login_active: false,
-        view_once_profile_generation: 0,
+        fresh_pair_pending: false,
+        fresh_pair_connected_at: None,
         status_publish_task: None,
         call: None,
         phone_only_calls: Vec::new(),
@@ -1299,6 +1303,7 @@ pub async fn run(
         group_info_tries: HashMap::new(),
         group_info_retry: Vec::new(),
         presence_subscribed: HashSet::new(),
+        presence_waiting: HashSet::new(),
         download_folder: None,
         cleaned_download_folders: HashSet::new(),
         keep_chats_archived: true,
@@ -1519,6 +1524,8 @@ pub async fn run(
     worker.stop_bot().await;
 }
 
+type HistoryChange = (ChatId, usize, Option<bool>);
+
 impl Worker {
     /// Handles `first` and the events already waiting behind it, up to
     /// `EVENT_BATCH` or `EVENT_BATCH_TIME`, with their archive writes
@@ -1589,10 +1596,13 @@ impl Worker {
                 generation,
                 restored,
             } => self.ghost_privacy_restored(generation, restored),
-            RuntimeEvent::ViewOnceUpgradeDue {
-                generation,
-                attempt,
-            } => self.handle_view_once_upgrade_due(generation, attempt),
+            RuntimeEvent::PresenceNotSubscribed { chat } => {
+                // Only a request already made can fail; an unlink since then
+                // forgot it.
+                if self.presence_subscribed.remove(&chat) {
+                    self.presence_waiting.insert(chat);
+                }
+            }
         }
     }
 }
@@ -1760,12 +1770,13 @@ impl DownloadManager {
         if let Some(pos) = self.queue.iter().position(|existing| {
             (&existing.chat, &existing.id, existing.card) == (&key.0, &key.1, key.2)
         }) {
-            if item.manual && !self.queue[pos].manual {
-                if let Some(mut existing) = self.queue.remove(pos) {
-                    existing.manual = true;
-                    self.queue.push_front(existing);
-                    return true;
-                }
+            if item.manual
+                && !self.queue[pos].manual
+                && let Some(mut existing) = self.queue.remove(pos)
+            {
+                existing.manual = true;
+                self.queue.push_front(existing);
+                return true;
             }
             return false;
         }
@@ -1849,6 +1860,8 @@ enum RuntimeEvent {
         online: bool,
         succeeded: bool,
     },
+    /// A contact's presence could not be asked for.
+    PresenceNotSubscribed { chat: ChatId },
     PreferencesRecovered {
         generation: u64,
         locks: bool,
@@ -1870,8 +1883,19 @@ enum RuntimeEvent {
         generation: u64,
         restored: Vec<whatsapp_rust::wacore::iq::privacy::PrivacyCategory>,
     },
-    /// Post-pair stabilization delay elapsed; ready to switch login profile to Android.
-    ViewOnceUpgradeDue { generation: u64, attempt: u8 },
+}
+
+/// The id a contact's presence is asked for under: the privacy id when the
+/// library knows it. The privacy token sent along is filed under that id, and
+/// WhatsApp has been seen to leave a request addressed to the number unanswered.
+async fn presence_target(client: &Client, jid: Jid) -> Jid {
+    if jid.is_lid() {
+        return jid;
+    }
+    match client.get_lid_pn_entry(&jid).await {
+        Ok(Some(entry)) => format!("{}@lid", entry.lid).parse().unwrap_or(jid),
+        _ => jid,
+    }
 }
 
 /// Renames an archive whose key is gone, with its SQLite side files, and
@@ -2118,13 +2142,14 @@ struct Worker {
     /// Raw-node forwarding lease held only while an unlinked session is pairing,
     /// dropped on first `Event::Connected` and in `stop_bot()` for zero runtime overhead.
     pairing_raw_lease: Option<whatsapp_rust::RawNodeLease>,
-    /// True when this bot started unlinked, so its first `Connected` schedules a
-    /// delayed background upgrade from Web pairing to Android View-Once login.
-    view_once_upgrade_pending: bool,
-    /// True while the active `Client` has the Android View-Once `ClientProfile` installed.
+    /// True while the active `Client` was started with the opt-in Android View-Once profile.
     view_once_login_active: bool,
-    /// Invalidates stale post-pair View-Once upgrade timers across restarts and toggles.
-    view_once_profile_generation: u64,
+    /// True between `PairSuccess` and the first `Connected` (or terminal logout),
+    /// allowing a conflict-free registration-socket `516` to reconnect once.
+    fresh_pair_pending: bool,
+    /// Timestamp of the first login/connect after a fresh pairing, used to detect
+    /// immediate `401` rejections of opt-in View-Once mode and fall back safely.
+    fresh_pair_connected_at: Option<Instant>,
     /// Active background Status publish task, aborted on `CancelStatusPublish` or `stop_bot`.
     status_publish_task: Option<tokio::task::JoinHandle<()>>,
     wa_sender: mpsc::UnboundedSender<RuntimeEvent>,
@@ -2180,7 +2205,10 @@ struct Worker {
     group_info_tries: HashMap<String, u32>,
     /// Next retry time for failed group metadata requests.
     group_info_retry: Vec<(Instant, String)>,
+    /// Direct chats whose contact's presence was asked for.
     presence_subscribed: HashSet<String>,
+    /// Direct chats whose contact's presence is asked for once connected.
+    presence_waiting: HashSet<String>,
     /// Chosen folder for new downloads, when not the cache.
     download_folder: Option<PathBuf>,
     /// Clean each chosen root once, before this worker can start downloads there.
@@ -2744,7 +2772,7 @@ impl Worker {
         let chat = self.canonical(&update.chat_jid);
         let id = update.message_id.clone();
         let starred = update.action.starred.unwrap_or(false);
-        let at = update.timestamp.timestamp();
+        let at = update.timestamp.as_secs();
         // An older event loses to the stored time and must not cancel a
         // request that is still in flight. Only a row that actually changed
         // retires that request.
@@ -3044,7 +3072,7 @@ impl Worker {
         let Some(at) = ack.timestamp.filter(|_| ack.error.is_none()) else {
             return;
         };
-        match self.archive.restamp_sent(&chat, &ack.id, at.timestamp()) {
+        match self.archive.restamp_sent(&chat, &ack.id, at.as_secs()) {
             Ok(changed) => {
                 self.awaiting_ack.remove(&ack.id);
                 if changed {
@@ -3386,7 +3414,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            if !message.get_base_message().lottie_sticker_message.is_set() {
+            if !message.base_message().lottie_sticker_message.is_set() {
                 continue;
             }
             let Some(content @ Content::Sticker { .. }) = classify(&message) else {
@@ -3705,8 +3733,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let album =
-                album_media(message.get_base_message(), media(None, None, None, None)).album;
+            let album = album_media(message.base_message(), media(None, None, None, None)).album;
             let Some(album) = album else { continue };
             let existing = match self.archive.message(&chat, &id) {
                 Ok(Some(existing)) => existing,
@@ -3776,7 +3803,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let base = message.get_base_message();
+            let base = message.base_message();
             if base.video_message.as_option().is_some() || base.ptv_message.as_option().is_none() {
                 continue;
             }
@@ -3826,7 +3853,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            let base = message.get_base_message();
+            let base = message.base_message();
             if !motion_photo_child(base) {
                 continue;
             }
@@ -3901,7 +3928,7 @@ impl Worker {
             let Ok(message) = wa::Message::decode_from_slice(&raw) else {
                 continue;
             };
-            if !hidden(message.get_base_message()) {
+            if !hidden(message.base_message()) {
                 continue;
             }
             match self.archive.delete_message(&chat, &id) {
@@ -3959,7 +3986,7 @@ impl Worker {
         };
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
-            .with_device_props(device_props_override())
+            .with_device_props(device_props_override(self.gb.view_once_android_pairing))
             .with_event_handler(UiEvents {
                 sender,
                 generation: self.privacy_generation,
@@ -3972,23 +3999,29 @@ impl Worker {
                 let client = bot.client();
                 let store_unlinked = client.pn().is_none() && client.lid().is_none();
                 let unlinked = store_unlinked && self.me_pn.is_none() && self.me_lid.is_none();
-                self.view_once_profile_generation =
-                    self.view_once_profile_generation.wrapping_add(1);
-                if let Some(profile) =
-                    client_profile_for_startup(self.gb.view_once_android_pairing, store_unlinked)
-                {
+                // An already-linked session ALWAYS keeps the exact profile it
+                // paired with so we never flip platforms on an active account.
+                let use_android_profile = if store_unlinked {
+                    self.gb.view_once_android_pairing
+                } else {
+                    self.archive
+                        .meta(PAIRED_VIEW_ONCE_META_KEY)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some("1")
+                };
+                if let Some(profile) = client_profile_for_session(use_android_profile) {
                     log::info!(
-                        "applying client profile for view-once compatibility (profile={}, web_info={}, passive_login={})",
+                        "applying immutable client profile for view-once compatibility (profile={}, web_info={}, passive_login={})",
                         self.gb.view_once_pairing_profile.log_name(),
                         profile.include_web_info,
                         profile.passive_login
                     );
                     client.set_client_profile(profile).await;
                     self.view_once_login_active = true;
-                    self.view_once_upgrade_pending = false;
                 } else {
                     self.view_once_login_active = false;
-                    self.view_once_upgrade_pending = store_unlinked;
                 }
                 self.sync_call_intercept_rules();
                 self.call_interceptor = Some(client.add_stanza_interceptor(Arc::new(
@@ -4044,66 +4077,6 @@ impl Worker {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         }
-    }
-
-    /// Schedules a background transition from the Web pairing profile to the
-    /// Android View-Once login profile after a fresh pairing stabilizes.
-    fn schedule_view_once_upgrade(&mut self, delay: Duration, attempt: u8) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        if attempt == 0 {
-            self.view_once_profile_generation = self.view_once_profile_generation.wrapping_add(1);
-        }
-        let generation = self.view_once_profile_generation;
-        let sender = self.wa_sender.clone();
-        let shutdown = client.shutdown_signal();
-        tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = whatsapp_rust::wacore::runtime::wait_for_shutdown(&shutdown) => {}
-                _ = tokio::time::sleep(delay) => {
-                    let _ = sender.send(RuntimeEvent::ViewOnceUpgradeDue {
-                        generation,
-                        attempt,
-                    });
-                }
-            }
-        });
-    }
-
-    /// Applies the post-pair Android View-Once login profile once initial
-    /// history sync has settled, reconnecting seamlessly without dropping state.
-    fn handle_view_once_upgrade_due(&mut self, generation: u64, attempt: u8) {
-        if generation != self.view_once_profile_generation
-            || self.gb.dnd_mode
-            || !self.gb.view_once_android_pairing
-            || self.view_once_login_active
-            || self.me_pn.is_none()
-            || !matches!(self.status, LinkStatus::Connected)
-        {
-            return;
-        }
-        if self.syncing && attempt < 4 {
-            self.schedule_view_once_upgrade(POST_PAIR_VIEW_ONCE_RETRY_DELAY, attempt + 1);
-            return;
-        }
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.view_once_login_active = true;
-        log::info!(
-            "applying post-pair client profile upgrade for view-once compatibility (profile={})",
-            self.gb.view_once_pairing_profile.log_name()
-        );
-        let has_handle = self.handle.is_some();
-        let profile = view_once_login_profile(true);
-        tokio::spawn(async move {
-            client.set_client_profile(profile).await;
-            if has_handle {
-                client.reconnect_immediately().await;
-            }
-        });
     }
 
     /// Recomputes `CallInterceptRules` from `self.gb` and `self.lid_to_pn` so
@@ -4466,9 +4439,7 @@ impl Worker {
     async fn stop_bot(&mut self) {
         self.blocklist.invalidate();
         self.pairing_raw_lease = None;
-        self.view_once_upgrade_pending = false;
         self.view_once_login_active = false;
-        self.view_once_profile_generation = self.view_once_profile_generation.wrapping_add(1);
         if let Some(task) = self.status_publish_task.take() {
             task.abort();
         }
@@ -5495,6 +5466,16 @@ impl Worker {
                 self.qr = None;
                 self.pair_code = None;
                 self.pairing_phone = None;
+                let _ = self.archive.set_meta(
+                    PAIRED_VIEW_ONCE_META_KEY,
+                    if self.view_once_login_active {
+                        "1"
+                    } else {
+                        "0"
+                    },
+                );
+                self.fresh_pair_pending = true;
+                self.fresh_pair_connected_at = None;
                 self.remember_identity(Some(pair.id.clone()), Some(pair.lid.clone()), None);
                 self.sync_stickers_on_connect = true;
                 self.set_status(LinkStatus::Connecting);
@@ -5504,6 +5485,8 @@ impl Worker {
                     "link: pair-error (platform={})",
                     pair_platform_label(&pair_error.platform)
                 );
+                self.fresh_pair_pending = false;
+                self.fresh_pair_connected_at = None;
                 self.qr = None;
                 self.pair_code = None;
                 self.pairing_phone = None;
@@ -5522,18 +5505,15 @@ impl Worker {
             }
             E::Connected(_) => {
                 self.pairing_raw_lease = None;
+                if std::mem::take(&mut self.fresh_pair_pending) {
+                    self.fresh_pair_connected_at = Some(Instant::now());
+                }
                 let (pn, lid, name) = match &self.client {
                     Some(client) => (client.pn(), client.lid(), Some(client.push_name())),
                     None => (None, None, None),
                 };
                 self.remember_identity(pn, lid, name);
                 self.set_status(LinkStatus::Connected);
-                if std::mem::take(&mut self.view_once_upgrade_pending)
-                    && self.gb.view_once_android_pairing
-                    && !self.view_once_login_active
-                {
-                    self.schedule_view_once_upgrade(POST_PAIR_VIEW_ONCE_UPGRADE_DELAY, 0);
-                }
                 self.fetch_blocklist();
                 self.retry_message_removals();
                 // A new connection may reach a phone that was away before.
@@ -5578,6 +5558,9 @@ impl Worker {
                     self.announce_presence(self.online_wanted);
                     self.reset_ghost_privacy_sync();
                     self.sync_ghost_account_privacy();
+                    for chat in std::mem::take(&mut self.presence_waiting) {
+                        self.subscribe_presence(chat);
+                    }
                     spawn_pin_limit_check(&client, self.events.clone(), self.waker.clone());
                     spawn_calling_gate_log(&client);
                     let channels = self.commands.clone();
@@ -5681,26 +5664,51 @@ impl Worker {
                     code,
                     conflict
                 );
+                // A fresh pairing can close the registration socket with a
+                // conflict-free `<stream:error code="516">` before login.
+                // Reconnect once using the saved credentials instead of wiping `session.db`.
+                if self.fresh_pair_pending && retry_fresh_pair_516(info) {
+                    self.fresh_pair_pending = false;
+                    self.fresh_pair_connected_at = Some(Instant::now());
+                    log::info!(
+                        "link: registration socket closed with 516 after pair-success; reconnecting once with saved session"
+                    );
+                    self.stop_bot().await;
+                    self.account_session = self.account_session.wrapping_add(1);
+                    self.set_status(LinkStatus::Connecting);
+                    self.start_bot().await;
+                    return;
+                }
+                // If an opt-in mobile View-Once pairing is immediately revoked
+                // with 401 right after pairing, fall back automatically to safe
+                // Official Desktop Web mode so the next QR/code succeeds cleanly.
+                let was_view_once = self.view_once_login_active
+                    || self
+                        .archive
+                        .meta(PAIRED_VIEW_ONCE_META_KEY)
+                        .ok()
+                        .flatten()
+                        .as_deref()
+                        == Some("1");
+                if was_view_once
+                    && code == "401"
+                    && (self.fresh_pair_pending
+                        || self
+                            .fresh_pair_connected_at
+                            .is_some_and(|at| at.elapsed() < FRESH_PAIR_FALLBACK_WINDOW))
+                {
+                    log::warn!(
+                        "link: mobile view-once pairing rejected with 401; switching automatically to safe Desktop Web mode"
+                    );
+                    self.gb.view_once_android_pairing = false;
+                    self.emit(Event::ViewOncePairingFallback);
+                }
+                self.fresh_pair_pending = false;
+                self.fresh_pair_connected_at = None;
                 self.on_logged_out().await;
             }
             E::ConnectFailure(failure) => {
                 if !failure.reason.is_logged_out() {
-                    if self.view_once_login_active {
-                        self.view_once_login_active = false;
-                        self.view_once_profile_generation =
-                            self.view_once_profile_generation.wrapping_add(1);
-                        if let Some(client) = self.client.clone() {
-                            log::warn!(
-                                "view-once Android login failed ({:?}); falling back to standard Web profile",
-                                failure.reason
-                            );
-                            tokio::spawn(async move {
-                                client
-                                    .set_client_profile(view_once_login_profile(false))
-                                    .await;
-                            });
-                        }
-                    }
                     let detail = failure
                         .message
                         .as_ref()
@@ -5761,10 +5769,13 @@ impl Worker {
                 });
             }
             E::Presence(presence) => {
+                // The answer names the contact as the request did, by privacy
+                // id, whose number only the library may know yet.
+                let id = self.canonical_sync_chat(&presence.from).await;
                 self.emit(Event::Presence {
-                    id: self.canonical(&presence.from),
+                    id,
                     online: presence.status != PresenceStatus::Unavailable,
-                    last_seen: presence.last_seen.map(|when| when.timestamp()),
+                    last_seen: presence.last_seen.map(|when| when.as_secs()),
                 });
             }
             E::ContactUpdate(update) => self.on_contact_update(update),
@@ -5775,12 +5786,12 @@ impl Worker {
                 // message arrives; without a row the metadata has nowhere to land.
                 // The row is dated by the notice, or it would sort last.
                 if matches!(&*update.action, GroupNotificationAction::Create { .. })
-                    && !self.predates_removal(&chat, update.timestamp.timestamp())
+                    && !self.predates_removal(&chat, update.timestamp.as_secs())
                 {
                     self.ensure_chat(&chat, None);
                     let _ = self
                         .archive
-                        .touch_activity(&chat, update.timestamp.timestamp());
+                        .touch_activity(&chat, update.timestamp.as_secs());
                     self.emit_chat(&chat);
                 }
                 if let GroupNotificationAction::Description { description, .. } = &*update.action {
@@ -5795,7 +5806,7 @@ impl Worker {
                     }
                 }
                 if let GroupNotificationAction::Ephemeral { expiration, .. } = &*update.action {
-                    let timestamp = update.timestamp.timestamp();
+                    let timestamp = update.timestamp.as_secs();
                     // Message removal does not order a timer setting, so a
                     // newer setting that predates a clear still applies. Only
                     // a chat removed outright is not brought back by one.
@@ -5890,7 +5901,7 @@ impl Worker {
                 let _ = self.archive.set_archived_at(
                     &chat,
                     update.action.archived.unwrap_or(false),
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 );
                 self.emit_chat(&chat);
             }
@@ -5900,7 +5911,7 @@ impl Worker {
                 let _ = self.archive.set_pinned_at(
                     &chat,
                     update.action.pinned.unwrap_or(false),
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 );
                 self.emit_chat(&chat);
             }
@@ -5918,9 +5929,9 @@ impl Worker {
                 } else {
                     None
                 };
-                let _ =
-                    self.archive
-                        .set_muted_at(&chat, until, update.timestamp.timestamp_millis());
+                let _ = self
+                    .archive
+                    .set_muted_at(&chat, until, update.timestamp.as_millis());
                 self.emit_chat(&chat);
             }
             E::RemoveRecentStickerUpdate(update) => self.recent_sticker_removed(update),
@@ -5931,9 +5942,9 @@ impl Worker {
                 let chat = self.canonical(&update.jid);
                 self.ensure_chat(&chat, None);
                 let locked = update.action.locked.unwrap_or(false);
-                let _ =
-                    self.archive
-                        .set_locked_at(&chat, locked, update.timestamp.timestamp_millis());
+                let _ = self
+                    .archive
+                    .set_locked_at(&chat, locked, update.timestamp.as_millis());
                 self.emit_chat(&chat);
             }
             E::DeleteChatUpdate(update) => {
@@ -5945,7 +5956,7 @@ impl Worker {
                         .message_range
                         .as_option()
                         .and_then(|range| range.last_message_timestamp),
-                    update.timestamp.timestamp(),
+                    update.timestamp.as_secs(),
                 );
                 self.remove_chat(&chat, through, update.delete_media);
             }
@@ -5958,7 +5969,7 @@ impl Worker {
                         .message_range
                         .as_option()
                         .and_then(|range| range.last_message_timestamp),
-                    update.timestamp.timestamp(),
+                    update.timestamp.as_secs(),
                 );
                 let _ = self.empty_chat(&chat, through, update.delete_media);
             }
@@ -6004,7 +6015,7 @@ impl Worker {
                 // timer change in an existing chat. Per-chat changes arrive
                 // as EPHEMERAL_SETTING or a typed group Ephemeral action.
                 let id = self.canonical(&update.from);
-                let timestamp = update.setting_timestamp.timestamp();
+                let timestamp = update.setting_timestamp.as_secs();
                 if self.is_me(&id) {
                     let stored = self
                         .archive
@@ -6034,10 +6045,10 @@ impl Worker {
                 self.emit(self.me_event());
             }
             E::UnarchiveChatsSettingUpdate(update) => {
-                match self.archive.set_unarchive_chats_at(
-                    update.unarchive_chats,
-                    update.timestamp.timestamp_millis(),
-                ) {
+                match self
+                    .archive
+                    .set_unarchive_chats_at(update.unarchive_chats, update.timestamp.as_millis())
+                {
                     Ok(unarchive) => {
                         self.phone_unarchive_chats = Some(unarchive);
                         self.phone_unarchive_unread = false;
@@ -6053,7 +6064,7 @@ impl Worker {
                 self.link_previews_unknown = false;
                 match self.archive.set_link_previews_disabled_at(
                     update.previews_disabled,
-                    update.timestamp.timestamp_millis(),
+                    update.timestamp.as_millis(),
                 ) {
                     Ok(disabled) => {
                         self.link_previews_disabled = disabled;
@@ -6157,6 +6168,8 @@ impl Worker {
     }
 
     async fn on_logged_out(&mut self) {
+        self.fresh_pair_pending = false;
+        self.fresh_pair_connected_at = None;
         self.stop_chat_export().await;
         self.contact_generation = self.contact_generation.wrapping_add(1);
         self.privacy_generation = self.privacy_generation.wrapping_add(1);
@@ -6182,6 +6195,7 @@ impl Worker {
         self.group_info_tries.clear();
         self.group_info_retry.clear();
         self.presence_subscribed.clear();
+        self.presence_waiting.clear();
         self.read_sync = ReadSync::default();
         self.favorite_chats = Default::default();
         self.poll_sending.clear();
@@ -6342,7 +6356,7 @@ impl Worker {
             ReceiptType::Sender if chat == self.me() => Delivery::Read,
             _ => return,
         };
-        let at = receipt.timestamp.timestamp();
+        let at = receipt.timestamp.as_secs();
         if receipt.source.chat.is_status_broadcast() {
             if matches!(status, Delivery::Read | Delivery::Played) {
                 let viewer = self.canonical(&receipt.source.sender);
@@ -6608,7 +6622,7 @@ impl Worker {
     /// Captures incoming `status@broadcast` updates (text, photo, video, revoke)
     /// for anonymous viewing, anti-delete retention, and one-click saving.
     fn ingest_status(&mut self, message: &Arc<wa::Message>, info: &MessageInfo) {
-        let base = message.get_base_message();
+        let base = message.base_message();
         if let Some(protocol) = base.protocol_message.as_option()
             && protocol.r#type == Some(wa::message::protocol_message::Type::REVOKE)
             && let Some(target) = protocol.key.as_option().and_then(|key| key.id.clone())
@@ -6624,7 +6638,7 @@ impl Worker {
         let sender_name = self
             .name_for(&sender)
             .or_else(|| (!info.push_name.is_empty()).then(|| info.push_name.to_string()));
-        let timestamp = info.timestamp.timestamp();
+        let timestamp = info.timestamp.as_secs();
         // Discard status updates already past WhatsApp's 24-hour lifetime.
         if timestamp > 0
             && crate::util::now().saturating_sub(timestamp) >= crate::gb::STATUS_EXPIRY_SECS
@@ -6834,7 +6848,7 @@ impl Worker {
                 if let Some(expiration) = protocol.ephemeral_expiration {
                     let timestamp = protocol
                         .ephemeral_setting_timestamp
-                        .unwrap_or_else(|| info.timestamp.timestamp());
+                        .unwrap_or_else(|| info.timestamp.as_secs());
                     let used_fallback = protocol.ephemeral_setting_timestamp.is_none();
                     // Message removal does not order a timer setting, so a
                     // newer setting that predates a clear still applies. Only
@@ -6907,10 +6921,19 @@ impl Worker {
                     {
                         let mentions =
                             self.mentions_of(&recorded_mention_ids(unwrap_view_once_base(edited)));
-                        // Preserve downloaded media when updating a caption.
+                        // A caption edit carries only the caption: apply it to
+                        // the stored copy so the attachment keeps its name, size
+                        // and downloaded file. Any other edit replaces the
+                        // content, keeping only downloaded media.
                         let existing = self.archive.message(&chat, &target).ok().flatten();
                         if let Some(existing) = &existing {
-                            content.keep_local_paths(&existing.content);
+                            let mut captioned = existing.content.clone();
+                            if captioned.apply_caption_edit(&content) {
+                                content = captioned;
+                            } else {
+                                content.keep_local_paths(&existing.content);
+                                content.keep_attachment_details(&existing.content);
+                            }
                         }
                         if let Ok(true) = self
                             .archive
@@ -6936,18 +6959,12 @@ impl Worker {
                 &sender,
                 from_me,
                 reaction,
-                info.timestamp.timestamp_millis(),
+                info.timestamp.as_millis(),
             );
             return;
         }
         if base.enc_reaction_message.is_set() {
-            self.store_enc_reaction(
-                &chat,
-                &sender,
-                from_me,
-                base,
-                info.timestamp.timestamp_millis(),
-            );
+            self.store_enc_reaction(&chat, &sender, from_me, base, info.timestamp.as_millis());
             return;
         }
         if let Some(update) = base.poll_update_message.as_option() {
@@ -6956,20 +6973,13 @@ impl Worker {
                 &info.id,
                 &info.source.sender.to_non_ad_string(),
                 from_me,
-                info.timestamp.timestamp(),
+                info.timestamp.as_secs(),
                 update,
             );
             return;
         }
         if let Some(pin) = base.pin_in_chat_message.as_option() {
-            self.ingest_pin(
-                &chat,
-                pin,
-                base,
-                info.timestamp.timestamp(),
-                &sender,
-                from_me,
-            );
+            self.ingest_pin(&chat, pin, base, info.timestamp.as_secs(), &sender, from_me);
             return;
         }
         if self.update_live_location(&chat, &sender, base, info) {
@@ -7004,7 +7014,7 @@ impl Worker {
                 push_name.as_ref().map(ToString::to_string)
             },
             from_me,
-            timestamp: info.timestamp.timestamp(),
+            timestamp: info.timestamp.as_secs(),
             content,
             status: if from_me {
                 Delivery::Sent
@@ -7088,7 +7098,7 @@ impl Worker {
         let Some((mut content, reference)) = live_location_of(base) else {
             return false;
         };
-        let now = info.timestamp.timestamp();
+        let now = info.timestamp.as_secs();
         if let Content::LiveLocation { updated, .. } = &mut content {
             *updated = now;
         }
@@ -7129,7 +7139,7 @@ impl Worker {
         id: &str,
         info: &MessageInfo,
     ) -> bool {
-        let now = info.timestamp.timestamp();
+        let now = info.timestamp.as_secs();
         if self.mark_share_on_the_phone(chat, sender, now) {
             return true;
         }
@@ -7150,7 +7160,7 @@ impl Worker {
                         live_location: true,
                         ..
                     }
-                ) && info.timestamp.timestamp() - message.timestamp <= LIVE_LOCATION_LIMIT
+                ) && info.timestamp.as_secs() - message.timestamp <= LIVE_LOCATION_LIMIT
             })
     }
 
@@ -7588,7 +7598,7 @@ impl Worker {
                 push_name.as_ref().map(ToString::to_string)
             },
             from_me,
-            timestamp: info.timestamp.timestamp(),
+            timestamp: info.timestamp.as_secs(),
             content: match unavailable {
                 // A live location keeps moving on the phone only, so say
                 // where to follow it rather than that it is on its way.
@@ -7805,7 +7815,7 @@ impl Worker {
             .quoted_message
             .as_option()
             .map(|quoted| {
-                let base = quoted.get_base_message();
+                let base = quoted.base_message();
                 let content = classify(quoted);
                 (
                     content.as_ref().map(Content::summary).unwrap_or_default(),
@@ -8024,7 +8034,7 @@ impl Worker {
         &mut self,
         parsed: ParsedHistory,
         metadata: bool,
-    ) -> (Vec<(ChatId, usize, Option<bool>)>, Vec<(ChatId, String)>) {
+    ) -> (Vec<HistoryChange>, Vec<(ChatId, String)>) {
         // Chats whose listed pictures, documents or links changed, told
         // once each rather than once per imported message.
         let mut media_changed_in: HashSet<ChatId> = HashSet::new();
@@ -9758,7 +9768,7 @@ impl Worker {
                     let Some(target) = dialog.save_file() else {
                         return;
                     };
-                    let event = match std::fs::copy(&source, &target) {
+                    let event = match crate::archive::once::save(&source, &target) {
                         Ok(_) => Event::Info(format!(
                             "Saved {}",
                             target.file_name().map_or_else(
@@ -10286,11 +10296,15 @@ impl Worker {
                 let events = self.events.clone();
                 let waker = self.waker.clone();
                 tokio::task::spawn_blocking(move || {
-                    let result = crate::updates::updater()
-                        .map_err(|error| format!("{error:#}"))
-                        .and_then(|updater| {
-                            updater.installation().map_err(|reason| reason.to_string())
-                        });
+                    let result = if crate::updates::CONFIG.publisher_key.is_none() {
+                        Err("Verified via GitHub Releases SHA-256".to_owned())
+                    } else {
+                        crate::updates::updater()
+                            .map_err(|error| format!("{error:#}"))
+                            .and_then(|updater| {
+                                updater.installation().map_err(|reason| reason.to_string())
+                            })
+                    };
                     let distro = if result.is_ok() {
                         None
                     } else {
@@ -10560,39 +10574,23 @@ impl Worker {
                     self.start_bot().await;
                 } else if !self.gb.dnd_mode
                     && prev_android_pairing != self.gb.view_once_android_pairing
+                    && self.handle.is_some()
+                    && self.me_pn.is_none()
+                    && self.me_lid.is_none()
+                    && self
+                        .client
+                        .as_ref()
+                        .is_some_and(|c| c.pn().is_none() && c.lid().is_none())
                 {
-                    self.view_once_profile_generation =
-                        self.view_once_profile_generation.wrapping_add(1);
-                    let linked = self.me_pn.is_some()
-                        || self.me_lid.is_some()
-                        || self
-                            .client
-                            .as_ref()
-                            .is_some_and(|c| c.pn().is_some() || c.lid().is_some());
-                    if linked {
-                        self.view_once_upgrade_pending = false;
-                        let enabled = self.gb.view_once_android_pairing;
-                        if self.view_once_login_active != enabled
-                            && let Some(client) = self.client.clone()
-                        {
-                            self.view_once_login_active = enabled;
-                            let has_handle = self.handle.is_some();
-                            let profile = view_once_login_profile(enabled);
-                            log::info!(
-                                "switching client profile for view-once compatibility (enabled={enabled})"
-                            );
-                            tokio::spawn(async move {
-                                client.set_client_profile(profile).await;
-                                if has_handle {
-                                    client.reconnect_immediately().await;
-                                }
-                            });
-                        }
-                    } else {
-                        // Unlinked sessions always pair as standard Web; remember
-                        // to upgrade after `Connected` if enabled.
-                        self.view_once_upgrade_pending = true;
-                    }
+                    // Only unlinked sessions restart to advertise the chosen
+                    // registration profile; linked sessions keep their paired
+                    // identity immutable until explicitly unlinked.
+                    self.qr = None;
+                    self.pair_code = None;
+                    self.pairing_phone = None;
+                    self.stop_bot().await;
+                    self.remove_session_db_files().await;
+                    self.start_bot().await;
                 }
                 let now_passive = self.gb_passive_presence();
                 let now_always_online = self.gb.effective_always_online();
@@ -11113,6 +11111,24 @@ impl Worker {
                 });
             }
             Command::PairWithPhone(phone) => {
+                if self.gb.dnd_mode {
+                    self.set_status(LinkStatus::PausedDnd);
+                    return;
+                }
+                // If an earlier 180 s pair code was already requested on this
+                // unlinked socket, recreate a clean unlinked client first so
+                // WhatsApp never fails with "a pair code is already outstanding".
+                if (self.pair_code.is_some() || self.pairing_phone.is_some())
+                    && self.me_pn.is_none()
+                    && self.me_lid.is_none()
+                {
+                    self.qr = None;
+                    self.pair_code = None;
+                    self.pairing_phone = None;
+                    self.stop_bot().await;
+                    self.remove_session_db_files().await;
+                    self.start_bot().await;
+                }
                 let Some(client) = self.client.clone() else {
                     self.emit(Event::Error("Not connected to WhatsApp yet".to_owned()));
                     return;
@@ -11140,12 +11156,16 @@ impl Worker {
                     self.set_status(status);
                 }
                 Err(error) => {
+                    self.pair_code = None;
                     self.pairing_phone = None;
                     self.emit(Event::Error(format!(
                         "Could not link by phone number: {error}"
                     )));
                     let status = self.unlinked();
                     self.set_status(status);
+                    if error.contains("already outstanding") || self.qr.is_none() {
+                        let _ = self.commands.send(Command::Relink);
+                    }
                 }
             },
             Command::Unlink => {
@@ -11191,7 +11211,13 @@ impl Worker {
                     self.set_status(LinkStatus::PausedDnd);
                     return;
                 }
+                self.qr = None;
+                self.pair_code = None;
+                self.pairing_phone = None;
                 self.stop_bot().await;
+                if self.me_pn.is_none() && self.me_lid.is_none() {
+                    self.remove_session_db_files().await;
+                }
                 self.start_bot().await;
             }
             Command::Shutdown => {}
@@ -12094,7 +12120,7 @@ impl Worker {
                 .ok()
                 .flatten()
                 .and_then(|raw| wa::Message::decode_from_slice(&raw).ok())
-                .is_some_and(|message| frequently_forwarded(message.get_base_message()))
+                .is_some_and(|message| frequently_forwarded(message.base_message()))
         }))
     }
 
@@ -12560,14 +12586,14 @@ impl Worker {
         // strip quote chains and secrets, and retain reusable media metadata.
         // Our own words are not marked forwarded, as on the phone, unless
         // they were a forward to begin with.
-        let own = source.from_me && !original.get_base_message().is_forwarded();
+        let own = source.from_me && !original.base_message().is_forwarded();
         let hide_tag = own || strip_tag;
         let (mut message, expiration) =
             outgoing_forward(&original, self.ephemeral_expiration(to_chat), hide_tag);
         // The forward goes without the people it mentions, so nobody is
         // tagged again; their tokens become names, in it and in our copy, or
         // both would show a bare number or privacy id (#1048).
-        let names = self.forward_mention_names(original.get_base_message());
+        let names = self.forward_mention_names(original.base_message());
         spell_out_body(&mut message, &names);
         let mut source = source;
         spell_out_content(&mut source.content, &names);
@@ -12807,15 +12833,41 @@ impl Worker {
             && !self.gb_passive_presence()
             && ChatKind::from_id(&chat) == ChatKind::Direct
             && chat != self.me()
-            && self.presence_subscribed.insert(chat.clone())
-            && let (Some(client), Some(jid)) = (self.client.clone(), Self::jid_of(&chat))
         {
-            tokio::spawn(async move {
-                if let Err(error) = client.presence().subscribe(jid).await {
-                    log::debug!("presence not subscribed: {error}");
-                }
-            });
+            self.subscribe_presence(chat);
         }
+    }
+
+    /// Asks for a contact's online state and last seen, once per contact. A
+    /// request made before the connection, as for the chat reopened at
+    /// startup, or one that fails waits for the next connection. The library
+    /// renews the ones that were sent.
+    fn subscribe_presence(&mut self, chat: ChatId) {
+        if self.gb_passive_presence() {
+            return;
+        }
+        let Some(jid) = Self::jid_of(&chat) else {
+            return;
+        };
+        let Some(client) = self
+            .client
+            .clone()
+            .filter(|_| matches!(self.status, LinkStatus::Connected))
+        else {
+            self.presence_waiting.insert(chat);
+            return;
+        };
+        if !self.presence_subscribed.insert(chat.clone()) {
+            return;
+        }
+        let sender = self.wa_sender.clone();
+        tokio::spawn(async move {
+            let target = presence_target(&client, jid).await;
+            if let Err(error) = client.presence().subscribe(target).await {
+                log::debug!("presence not subscribed: {error}");
+                let _ = sender.send(RuntimeEvent::PresenceNotSubscribed { chat });
+            }
+        });
     }
 
     fn download(&mut self, chat: ChatId, id: String) {
@@ -13146,6 +13198,8 @@ impl Worker {
             (Some(jid), Some(row)) if jid.is_group() => Self::jid_of(&row.sender),
             _ => None,
         };
+        let private = is_view_once_message(&message)
+            || row.as_ref().is_some_and(|m| m.content.is_view_once_media());
         let mut fresh_base = base;
         let mut refreshed = move |direct: String| -> Option<Box<dyn Downloadable>> {
             if let Some(media) = fresh_base.image_message.as_option_mut() {
@@ -13213,6 +13267,28 @@ impl Worker {
             let path = named
                 .unwrap_or_else(|| media_path(&dir, &chat, &cache_id, &mime, file_name.as_deref()));
             let result = with_attachment_deadline(deadline, async {
+                if private {
+                    use crate::archive::once;
+                    let max = limit.min(once::LIMIT);
+                    let limits = whatsapp_rust::download::DownloadLimits::new(max + 64, max);
+                    let bytes = client
+                        .download(&*downloadable, limits)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    if cancel.load(Ordering::Acquire) {
+                        return Err(DOWNLOAD_CANCELLED.to_owned());
+                    }
+                    let protected = cache.join(format!(
+                        ".zf-once-{}",
+                        cache_path.file_name().unwrap().to_string_lossy()
+                    ));
+                    return tokio::task::spawn_blocking(move || {
+                        once::store(&protected, &bytes).map_err(|e| e.to_string())?;
+                        Ok(protected)
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                }
                 match fetch_attachment_cancellable(
                     &client,
                     &*downloadable,
@@ -13251,7 +13327,7 @@ impl Worker {
                                 };
                                 let request = MediaReuploadRequest { target, media_key };
                                 match client.media_reupload().request(&request).await {
-                                    Ok(MediaRetryResult::Success { direct_path }) => {
+                                    Ok(MediaRetryResult::Success { direct_path, .. }) => {
                                         match refreshed(direct_path) {
                                             Some(again) => {
                                                 fetch_attachment_cancellable(
@@ -13431,7 +13507,7 @@ impl Worker {
                                 };
                                 let request = MediaReuploadRequest { target, media_key };
                                 match client.media_reupload().request(&request).await {
-                                    Ok(MediaRetryResult::Success { direct_path }) => {
+                                    Ok(MediaRetryResult::Success { direct_path, .. }) => {
                                         if let Some(again) = sticker_audio_of_mut(&mut fresh_base) {
                                             again.direct_path = Some(direct_path);
                                             again.url = None;
@@ -15801,7 +15877,7 @@ fn outgoing_forward(
     expiration: Option<u32>,
     own: bool,
 ) -> (wa::Message, Option<u32>) {
-    let mut message = original.get_base_message().prepare_for_forward();
+    let mut message = original.base_message().prepare_for_forward();
     if let Some(mut context) = context_of(&message).cloned() {
         // A forward belongs to the destination chat. The library retains the
         // source timer, including when the destination has no timer at all.
@@ -16345,7 +16421,7 @@ fn silence_everyone(context: &mut wa::ContextInfo) {
     };
     // Quotes may retain protocol wrappers, while set_context_info operates on
     // the core body. Keep that body when replacing the quoted copy.
-    let mut base = quoted.get_base_message().clone();
+    let mut base = quoted.base_message().clone();
     let Some(mut inner) = context_of(&base).cloned() else {
         return;
     };
@@ -16881,6 +16957,42 @@ fn classify_with_options(message: &wa::Message, preserve_view_once: bool) -> Opt
     Some(content)
 }
 
+/// The message inside the wrappers that only carry another copy of it: the
+/// device-sent copy, then the disappearing, view-once, document-with-caption
+/// and edit wrappers, peeled once each in that order. whatsapp-rust's
+/// `get_base_message` peels every future-proof wrapper since its #2076,
+/// among them the associated child that makes a message a motion photo's clip
+/// or an HD copy, a group status mention, and a bot invocation, all of which
+/// are read from the message holding the wrapper here.
+pub(crate) trait BaseMessage {
+    fn base_message(&self) -> &wa::Message;
+}
+
+impl BaseMessage for wa::Message {
+    fn base_message(&self) -> &wa::Message {
+        let mut current = self;
+        macro_rules! peel {
+            ($field:ident) => {
+                if let Some(inner) = current
+                    .$field
+                    .as_option()
+                    .and_then(|wrapper| wrapper.message.as_option())
+                {
+                    current = inner;
+                }
+            };
+        }
+        peel!(device_sent_message);
+        peel!(ephemeral_message);
+        peel!(view_once_message);
+        peel!(view_once_message_v2);
+        peel!(view_once_message_v2_extension);
+        peel!(document_with_caption_message);
+        peel!(edited_message);
+        current
+    }
+}
+
 /// Converts a protocol message to visible content, or `None` for internal
 /// traffic. Takes the whole message, wrappers included: view-once media
 /// arrives wrapped, and WhatsApp keeps it for the phone, so a linked device
@@ -17358,7 +17470,9 @@ fn decode_audio_bytes_to_mono_48k(bytes: &[u8]) -> Result<Vec<f32>, String> {
     }
     let samples: Vec<f32> = output
         .stdout
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|chunk| {
             let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
             if v.is_finite() { v } else { 0.0 }
@@ -19123,7 +19237,7 @@ fn parse_conversation_with_options(
         // snapshots above (#582).
         let sealed = snapshot
             .is_none()
-            .then(|| extract_envelope(original.get_base_message()))
+            .then(|| extract_envelope(original.base_message()))
             .flatten()
             .and_then(|envelope| {
                 let target = envelope.target_id().filter(|id| !id.is_empty())?;
@@ -19261,7 +19375,7 @@ fn parse_conversation_with_options(
                         .and_then(|context| context.message_secret.clone())
                         .or_else(|| {
                             original
-                                .get_base_message()
+                                .base_message()
                                 .message_context_info
                                 .as_option()
                                 .and_then(|context| context.message_secret.clone())
@@ -19349,7 +19463,7 @@ fn reaction_emoji(text: Option<&str>, grouping_key: Option<&str>) -> Option<Stri
 
 fn message_secret_from_raw(raw: &[u8]) -> Option<Vec<u8>> {
     let message = wa::Message::decode_from_slice(raw).ok()?;
-    let base = message.get_base_message();
+    let base = message.base_message();
     message
         .message_context_info
         .as_option()
@@ -22026,6 +22140,99 @@ mod tests {
         );
     }
 
+    async fn offline_client(directory: &tempfile::TempDir) -> Arc<Client> {
+        let store = whatsapp_rust::store::SqliteStore::open(
+            directory.path().join("session.db").to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+        // Build only: never run or spawn this bot, so the fixture stays offline.
+        let bot = host_owned_presence(Bot::builder().with_backend(store))
+            .build()
+            .await
+            .unwrap();
+        let client = bot.client();
+        client
+            .add_lid_pn_mapping(
+                "100000000001",
+                "4915700000001",
+                whatsapp_rust::wacore::types::lid_pn::LearningSource::Usync,
+            )
+            .await
+            .unwrap();
+        client
+    }
+
+    #[tokio::test]
+    async fn a_contacts_presence_is_asked_for_by_privacy_id_when_known() {
+        let directory = tempfile::tempdir().unwrap();
+        let client = offline_client(&directory).await;
+        for (chat, asked) in [
+            ("4915700000001@s.whatsapp.net", "100000000001@lid"),
+            ("100000000001@lid", "100000000001@lid"),
+            // No mapping: the number is all there is.
+            (
+                "4915700000002@s.whatsapp.net",
+                "4915700000002@s.whatsapp.net",
+            ),
+        ] {
+            let target = presence_target(&client, chat.parse().unwrap()).await;
+            assert_eq!(target.to_string(), asked);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_presence_answer_by_privacy_id_reaches_the_phone_chat() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut worker, events, _, _) = receipt_tests::worker();
+        worker.client = Some(offline_client(&directory).await);
+        assert!(worker.lid_to_pn.is_empty());
+        let presence = wa_events::PresenceUpdate::builder()
+            .from("100000000001@lid".parse().unwrap())
+            .status(PresenceStatus::Unavailable)
+            .maybe_last_seen(whatsapp_rust::wacore::time::from_secs(1_700_000_000))
+            .build();
+        worker
+            .handle_wa_event(Arc::new(wa_events::Event::Presence(presence)))
+            .await;
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            Event::Presence { id, online: false, last_seen: Some(1_700_000_000) }
+                if id == "4915700000001@s.whatsapp.net"
+        )));
+    }
+
+    #[tokio::test]
+    async fn a_presence_request_that_could_not_be_sent_waits_for_the_connection() {
+        const CHAT: &str = "4915700000001@s.whatsapp.net";
+        let directory = tempfile::tempdir().unwrap();
+        let (mut worker, _events, _, mut wa_events) = receipt_tests::worker();
+        worker.client = Some(offline_client(&directory).await);
+
+        // The chat reopened at startup loads before the connection is up.
+        worker.status = LinkStatus::Connecting;
+        worker.load_chat(CHAT.into(), None);
+        assert!(worker.presence_waiting.contains(CHAT));
+        assert!(!worker.presence_subscribed.contains(CHAT));
+
+        // Connected to the worker but not on the wire: the request fails.
+        worker.status = LinkStatus::Connected;
+        worker.load_chat(CHAT.into(), None);
+        assert!(worker.presence_subscribed.contains(CHAT));
+        worker.presence_waiting.clear();
+        let event = tokio::time::timeout(Duration::from_secs(1), wa_events.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &event,
+            RuntimeEvent::PresenceNotSubscribed { chat } if chat == CHAT
+        ));
+        worker.runtime_event(event).await;
+        assert!(worker.presence_waiting.contains(CHAT));
+        assert!(!worker.presence_subscribed.contains(CHAT));
+    }
+
     #[tokio::test]
     async fn failed_presence_send_retries_when_the_window_state_repeats() {
         let (mut worker, _events, _, mut wa_events) = receipt_tests::worker();
@@ -22540,150 +22747,101 @@ mod tests {
     }
 
     #[test]
-    fn view_once_device_props_override_always_uses_genuine_desktop_companion() {
-        let props = device_props_override();
-        assert_eq!(props.os.as_deref(), Some(device_name().as_str()));
-        assert_eq!(
-            props.platform_type,
-            Some(wa::device_props::PlatformType::DESKTOP)
-        );
-        assert_eq!(props.version, Some(app_version()));
-        assert_eq!(props.require_full_sync, None);
-        assert!(props.history_sync_config.is_none());
-    }
-
-    #[test]
-    fn view_once_two_phase_web_pairing_and_android_login_payloads() {
-        use whatsapp_rust::wacore::client_profile::{ClientProfile, WebSubPlatform};
+    fn view_once_device_props_and_immutable_session_profiles() {
+        use whatsapp_rust::wacore::client_profile::WebSubPlatform;
         use whatsapp_rust::wacore::store::{Device, device::default_history_sync_config};
 
-        // Guarda H3: unlinked sessions (`store_unlinked = true`) ALWAYS keep
-        // `ClientProfile::web()` (`None`) during QR/code pairing and initial 515.
-        assert!(client_profile_for_startup(false, true).is_none());
-        assert!(client_profile_for_startup(true, true).is_none());
-        assert!(client_profile_for_startup(false, false).is_none());
-
-        // Phase 1: Registration payload (even with View-Once enabled) is 100%
-        // standard WhatsApp Web + DESKTOP DeviceProps.
-        let mut reg_device = Device::new();
-        reg_device.set_device_props(device_props_override());
-        if let Some(cp) = client_profile_for_startup(true, true) {
-            reg_device.set_client_profile(cp);
-        }
-        let reg_payload = reg_device.get_client_payload();
+        // 1. Default safe mode (`android_pairing = false`): Official Desktop Web.
+        let web_props = device_props_override(false);
+        assert_eq!(web_props.os.as_deref(), Some(device_name().as_str()));
         assert_eq!(
-            reg_payload
-                .user_agent
-                .as_option()
-                .and_then(|ua| ua.platform),
+            web_props.platform_type,
+            Some(wa::device_props::PlatformType::DESKTOP)
+        );
+        assert_eq!(web_props.version, Some(app_version()));
+        assert_eq!(web_props.require_full_sync, None);
+        assert!(web_props.history_sync_config.is_none());
+        assert!(client_profile_for_session(false).is_none());
+
+        let mut web_device = Device::new();
+        web_device.set_device_props(web_props);
+        let web_reg = web_device.get_client_payload();
+        assert_eq!(
+            web_reg.user_agent.as_option().and_then(|ua| ua.platform),
             Some(wa::client_payload::user_agent::Platform::WEB)
         );
         assert_eq!(
-            reg_payload
-                .user_agent
-                .as_option()
-                .and_then(|ua| ua.device.as_deref()),
-            Some("Desktop")
-        );
-        assert_eq!(
-            reg_payload
+            web_reg
                 .web_info
                 .as_option()
                 .and_then(|info| info.web_sub_platform),
             Some(WebSubPlatform::WEB_BROWSER)
         );
-        let reg_props_bytes = reg_payload
-            .device_pairing_data
-            .as_option()
-            .and_then(|reg| reg.device_props.as_deref())
-            .expect("registration device_props bytes");
-        let reg_props = wa::DeviceProps::decode_from_slice(reg_props_bytes).expect("DeviceProps");
-        assert_eq!(reg_props.os.as_deref(), Some(device_name().as_str()));
+        let decoded_web_props = wa::DeviceProps::decode_from_slice(
+            web_reg
+                .device_pairing_data
+                .as_option()
+                .and_then(|reg| reg.device_props.as_deref())
+                .expect("registration device_props"),
+        )
+        .expect("DeviceProps");
         assert_eq!(
-            reg_props.platform_type,
+            decoded_web_props.platform_type,
             Some(wa::device_props::PlatformType::DESKTOP)
         );
-        assert_eq!(reg_props.require_full_sync, Some(false));
         assert_eq!(
-            reg_props.history_sync_config.as_option(),
+            decoded_web_props.history_sync_config.as_option(),
             Some(&default_history_sync_config())
         );
 
-        // Phase 2: Once already linked (`store_unlinked = false`), login payload
-        // uses Android 16 (`Google Pixel 9`) without `web_info` or `device_pairing_data`.
-        let login_cp =
-            client_profile_for_startup(true, false).expect("linked session gets Android profile");
+        // 2. Opt-in View-Once mode (`android_pairing = true`): immutable Android companion.
+        let mobile_props = device_props_override(true);
+        assert_eq!(mobile_props.os.as_deref(), Some("Android"));
         assert_eq!(
-            login_cp.user_agent_platform,
+            mobile_props.platform_type,
+            Some(wa::device_props::PlatformType::ANDROID_PHONE)
+        );
+        let mobile_cp = client_profile_for_session(true).expect("opt-in mobile profile");
+        assert_eq!(
+            mobile_cp.user_agent_platform,
             wa::client_payload::user_agent::Platform::ANDROID
         );
-        assert_eq!(login_cp.manufacturer, "Google");
-        assert_eq!(login_cp.device, "Pixel 9");
-        assert_eq!(login_cp.os_version, "16");
-        assert!(!login_cp.include_web_info);
-        assert!(!login_cp.passive_login);
-        assert!(login_cp.phone_id.is_none());
-
-        let mut login_device = reg_device;
-        login_device.pn = Some("5511999999999:12@s.whatsapp.net".parse().unwrap());
-        login_device.set_client_profile(login_cp);
-        let login_payload = login_device.get_client_payload();
-        let ua = login_payload.user_agent.as_option().expect("user_agent");
-        assert_eq!(
-            ua.platform,
-            Some(wa::client_payload::user_agent::Platform::ANDROID)
-        );
-        assert_eq!(ua.manufacturer.as_deref(), Some("Google"));
-        assert_eq!(ua.device.as_deref(), Some("Pixel 9"));
-        assert_eq!(ua.os_version.as_deref(), Some("16"));
-        assert_eq!(ua.os_build_number.as_deref(), Some("16"));
-        assert!(ua.phone_id.is_none());
-        assert!(
-            login_payload.web_info.is_unset(),
-            "Android login payload must omit web_info so live View-Once keys arrive"
-        );
-        assert!(login_payload.device_pairing_data.is_unset());
-        assert_eq!(login_payload.passive, Some(false));
-
-        // Fallback / disabled profile restores exact `ClientProfile::web()` defaults.
-        let web_fallback = view_once_login_profile(false);
-        let web_default = ClientProfile::web();
-        assert_eq!(
-            web_fallback.user_agent_platform,
-            web_default.user_agent_platform
-        );
-        assert_eq!(web_fallback.include_web_info, web_default.include_web_info);
-        assert_eq!(web_fallback.device, web_default.device);
-        assert_eq!(web_fallback.os_version, web_default.os_version);
+        assert!(mobile_cp.include_web_info);
+        assert!(!mobile_cp.passive_login);
+        assert!(mobile_cp.phone_id.is_none());
     }
 
-    #[tokio::test]
-    async fn view_once_post_pair_upgrade_waits_for_sync_and_respects_generation() {
-        let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
-        let directory = tempfile::tempdir().unwrap();
-        let store = whatsapp_rust::store::SqliteStore::open(
-            directory.path().join("session.db").to_str().unwrap(),
-        )
-        .await
-        .unwrap();
-        let bot = Bot::builder().with_backend(store).build().await.unwrap();
-        worker.client = Some(bot.client());
-        worker.gb.view_once_android_pairing = true;
-        worker.view_once_profile_generation = 7;
+    #[test]
+    fn retry_fresh_pair_516_matches_only_conflict_free_registration_stream_error() {
+        use whatsapp_rust::wacore_binary::builder::NodeBuilder;
 
-        // Stale generation is ignored.
-        worker.handle_view_once_upgrade_due(6, 0);
-        assert!(!worker.view_once_login_active);
+        let stream_516 = wa_events::LoggedOut::builder()
+            .on_connect(false)
+            .reason(ConnectFailureReason::LoggedOut)
+            .raw(NodeBuilder::new("stream:error").attr("code", "516").build())
+            .build();
+        assert!(retry_fresh_pair_516(&stream_516));
 
-        // Active initial HistorySync defers upgrade rather than interrupting sync.
-        worker.syncing = true;
-        worker.handle_view_once_upgrade_due(7, 0);
-        assert!(!worker.view_once_login_active);
+        let conflict_516 = wa_events::LoggedOut::builder()
+            .on_connect(false)
+            .reason(ConnectFailureReason::LoggedOut)
+            .raw(
+                NodeBuilder::new("stream:error")
+                    .attr("code", "516")
+                    .children([NodeBuilder::new("conflict")
+                        .attr("type", "device_removed")
+                        .build()])
+                    .build(),
+            )
+            .build();
+        assert!(!retry_fresh_pair_516(&conflict_516));
 
-        // Once syncing finishes, the scheduled upgrade activates the Android login profile.
-        worker.syncing = false;
-        worker.handle_view_once_upgrade_due(7, 1);
-        assert!(worker.view_once_login_active);
+        let on_connect_516 = wa_events::LoggedOut::builder()
+            .on_connect(true)
+            .reason(ConnectFailureReason::LoggedOut)
+            .raw(NodeBuilder::new("stream:error").attr("code", "516").build())
+            .build();
+        assert!(!retry_fresh_pair_516(&on_connect_516));
     }
 
     #[tokio::test]
@@ -22939,6 +23097,7 @@ mod tests {
                     .build(),
             )
             .build();
+        assert!(!retry_business_pair(&conflict));
         assert_eq!(
             logged_out_log_fields(&conflict),
             ("stream:error", "none".to_owned(), "device_removed")
@@ -23240,8 +23399,10 @@ mod tests {
         ));
 
         // Flip preserve_view_once on via SetGbConfig.
-        let mut cfg = crate::gb::GbWorkerConfig::default();
-        cfg.preserve_view_once = true;
+        let cfg = crate::gb::GbWorkerConfig {
+            preserve_view_once: true,
+            ..Default::default()
+        };
         worker.handle_command(Command::SetGbConfig(cfg)).await;
 
         let upgraded = worker
@@ -23946,7 +24107,7 @@ mod tests {
         source.non_jid_mentions = Some(1);
         let original = wa::Message::text_with_context(text.clone(), source);
 
-        let names = worker.forward_mention_names(original.get_base_message());
+        let names = worker.forward_mention_names(original.base_message());
         let spelled = format!(
             "@Ada Lovelace @Grace @{} @100000000009 @Carmine, see @all",
             crate::util::phone("4915700000003")
@@ -24026,7 +24187,7 @@ mod tests {
         let quoted = context.quoted_message.as_option().unwrap();
         assert_eq!(quoted.text_content(), Some("wrapped @all"));
         assert_eq!(
-            context_of(quoted.get_base_message()).and_then(|inner| inner.non_jid_mentions),
+            context_of(quoted.base_message()).and_then(|inner| inner.non_jid_mentions),
             Some(2)
         );
     }
@@ -24148,7 +24309,7 @@ mod tests {
                 assert!(
                     matches!(classify(&message), Some(Content::Audio { voice_note: note, .. }) if note == voice_note)
                 );
-                assert_eq!(forwarded_of(message.get_base_message()), forwarded);
+                assert_eq!(forwarded_of(message.base_message()), forwarded);
             }
         }
     }
@@ -25675,9 +25836,9 @@ mod receipt_tests {
             client: None,
             handle: None,
             pairing_raw_lease: None,
-            view_once_upgrade_pending: false,
             view_once_login_active: false,
-            view_once_profile_generation: 0,
+            fresh_pair_pending: false,
+            fresh_pair_connected_at: None,
             status_publish_task: None,
             call: None,
             phone_only_calls: Vec::new(),
@@ -25708,6 +25869,7 @@ mod receipt_tests {
             group_info_tries: HashMap::new(),
             group_info_retry: Vec::new(),
             presence_subscribed: HashSet::new(),
+            presence_waiting: HashSet::new(),
             download_folder: None,
             cleaned_download_folders: HashSet::new(),
             keep_chats_archived: true,
@@ -25813,7 +25975,7 @@ mod receipt_tests {
             let mut message = own_message(id, 1);
             let Some(Content::Image {
                 mut media, caption, ..
-            }) = classify_base(raw.get_base_message())
+            }) = classify_base(raw.base_message())
             else {
                 panic!("not an image");
             };
@@ -28569,10 +28731,7 @@ mod receipt_tests {
                 .expect("sync creates the chat");
             assert_eq!(before.muted_until, enabled.then_some(0));
             assert_eq!(before.pinned, enabled);
-            assert_eq!(
-                before.pinned_at,
-                if enabled { time.timestamp_millis() } else { 0 }
-            );
+            assert_eq!(before.pinned_at, if enabled { time.as_millis() } else { 0 });
 
             let mut stale = history(0);
             stale.chats[0].pinned_at = Some(if enabled { 0 } else { 123_000 });
@@ -28655,7 +28814,7 @@ mod receipt_tests {
         let id = other.chats[0].id.clone();
         worker
             .archive
-            .set_archived_at(&id, false, time.timestamp_millis() + 1)
+            .set_archived_at(&id, false, time.as_millis() + 1)
             .unwrap();
         assert!(!worker.archive.chat(PEER).unwrap().unwrap().archived);
     }
@@ -31258,7 +31417,7 @@ mod chat_removal_tests {
                     .chat_jid(CHAT.parse().unwrap())
                     .message_id("m100".to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -31318,7 +31477,7 @@ mod chat_removal_tests {
                     .chat_jid(CHAT.parse().unwrap())
                     .message_id(id.to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -31373,7 +31532,7 @@ mod chat_removal_tests {
                     .chat_jid(CHAT.parse().unwrap())
                     .message_id("m100".to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -31432,7 +31591,7 @@ mod chat_removal_tests {
                         .chat_jid(source.parse().unwrap())
                         .message_id("m100".to_owned())
                         .from_me(true)
-                        .timestamp(std::time::SystemTime::now().into())
+                        .timestamp(whatsapp_rust::wacore::time::now_utc())
                         .action(Box::default())
                         .from_full_sync(false)
                         .build(),
@@ -31481,7 +31640,7 @@ mod chat_removal_tests {
             .unwrap();
         for error in [
             AppStateError::NotConnected,
-            AppStateError::Internal(anyhow::anyhow!("fixture lost acknowledgement")),
+            AppStateError::Internal("fixture lost acknowledgement".into()),
             AppStateError::InvalidRequest("no app state sync key available".into()),
         ] {
             worker
@@ -31581,7 +31740,7 @@ mod chat_removal_tests {
                     wa_events::DeleteChatUpdate::builder()
                         .jid(CHAT.parse().unwrap())
                         .delete_media(false)
-                        .timestamp((std::time::UNIX_EPOCH + Duration::from_secs(300)).into())
+                        .timestamp(whatsapp_rust::wacore::time::from_secs(300).unwrap())
                         .action(Box::new({
                             let mut proto = wa::sync_action_value::DeleteChatAction::default();
                             proto.message_range = Some({
@@ -31760,7 +31919,7 @@ mod chat_removal_tests {
                         .chat_jid(CHAT.parse().unwrap())
                         .message_id("m100".to_owned())
                         .from_me(false)
-                        .timestamp(std::time::SystemTime::now().into())
+                        .timestamp(whatsapp_rust::wacore::time::now_utc())
                         .action(Box::default())
                         .from_full_sync(true)
                         .build(),
@@ -31965,7 +32124,7 @@ mod chat_removal_tests {
                     .chat_jid(group.parse().unwrap())
                     .message_id("own".to_owned())
                     .from_me(true)
-                    .timestamp(std::time::SystemTime::now().into())
+                    .timestamp(whatsapp_rust::wacore::time::now_utc())
                     .action(Box::default())
                     .from_full_sync(false)
                     .build(),
@@ -32184,7 +32343,7 @@ mod chat_removal_tests {
         let now = whatsapp_rust::wacore::time::now_utc();
         worker
             .archive
-            .star(CHAT, "m1", now.timestamp() + 10_000)
+            .star(CHAT, "m1", now.as_secs() + 10_000)
             .unwrap();
         worker.star_generation.insert((CHAT.into(), "m1".into()), 3);
         let stale = wa_events::StarUpdate::builder()
@@ -33241,7 +33400,7 @@ mod lottie_sticker_tests {
             content,
             Content::Sticker { media, animated: true, .. } if media.mime == "application/was"
         ));
-        assert!(sticker_of(message.get_base_message()).is_some());
+        assert!(sticker_of(message.base_message()).is_some());
     }
 
     #[test]
@@ -33477,8 +33636,10 @@ mod ghost_mode_tests {
         let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
         assert!(!worker.call_intercept_rules.read().unwrap().suppress_all);
 
-        let mut cfg = crate::gb::GbWorkerConfig::default();
-        cfg.hide_second_tick = true;
+        let mut cfg = crate::gb::GbWorkerConfig {
+            hide_second_tick: true,
+            ..Default::default()
+        };
         worker
             .handle_command(Command::SetGbConfig(cfg.clone()))
             .await;
@@ -33515,19 +33676,22 @@ mod ghost_mode_tests {
         const CHAT: &str = "5511999990001@s.whatsapp.net";
         for (name, cfg) in [
             ("ghost_mode", {
-                let mut c = crate::gb::GbWorkerConfig::default();
-                c.ghost_mode = true;
-                c
+                crate::gb::GbWorkerConfig {
+                    ghost_mode: true,
+                    ..Default::default()
+                }
             }),
             ("hide_second_tick", {
-                let mut c = crate::gb::GbWorkerConfig::default();
-                c.hide_second_tick = true;
-                c
+                crate::gb::GbWorkerConfig {
+                    hide_second_tick: true,
+                    ..Default::default()
+                }
             }),
             ("read_receipts_on_reply", {
-                let mut c = crate::gb::GbWorkerConfig::default();
-                c.read_receipts_on_reply = true;
-                c
+                crate::gb::GbWorkerConfig {
+                    read_receipts_on_reply: true,
+                    ..Default::default()
+                }
             }),
         ] {
             let (mut worker, _events, _inbox, _wa) = receipt_tests::worker();
@@ -33591,8 +33755,10 @@ mod ghost_mode_tests {
         // while `set_available()` is still in flight.
         worker.online_wanted = false;
         worker.online_changed = Instant::now();
-        let mut cfg = crate::gb::GbWorkerConfig::default();
-        cfg.ghost_mode = true;
+        let cfg = crate::gb::GbWorkerConfig {
+            ghost_mode: true,
+            ..Default::default()
+        };
         worker.handle_command(Command::SetGbConfig(cfg)).await;
         assert!(
             worker.presence_refresh_pending,
@@ -34294,7 +34460,7 @@ mod ghost_mode_tests {
         assert_eq!(viewed.len(), 1);
         assert_eq!(viewed[0].0, "st-own-1");
         assert_eq!(viewed[0].1.id, "5511999998888@s.whatsapp.net");
-        assert_eq!(viewed[0].1.viewed_at, now.timestamp());
+        assert_eq!(viewed[0].1.viewed_at, now.as_secs());
     }
 
     #[test]

@@ -12,6 +12,20 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, VecDeque};
 use std::path::{Path, PathBuf};
+
+trait MediaReader: std::io::Read + std::io::Seek + Send + Sync {}
+impl<T: std::io::Read + std::io::Seek + Send + Sync> MediaReader for T {}
+
+fn open_video(path: &Path) -> std::io::Result<(Box<dyn MediaReader>, u64)> {
+    if crate::archive::once::protected(path) {
+        let bytes = crate::archive::once::read(path)?;
+        let size = bytes.len() as u64;
+        return Ok((Box::new(std::io::Cursor::new(bytes)), size));
+    }
+    let file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    Ok((Box::new(file), len))
+}
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError};
@@ -348,7 +362,7 @@ fn sound_decoder(path: &Path, from: Duration) -> Option<AacTrack> {
 /// sound of the videos WhatsApp sends, whose `esds` carries a custom
 /// SLConfigDescriptor (#265), so the track is read the way the picture is.
 struct AacTrack {
-    mp4: mp4::Mp4Reader<std::io::BufReader<std::fs::File>>,
+    mp4: mp4::Mp4Reader<std::io::BufReader<Box<dyn MediaReader>>>,
     track: u32,
     /// The next sample to decode, numbered from 1.
     next: u32,
@@ -369,8 +383,8 @@ impl AacTrack {
     fn open(path: &Path, from: Duration) -> Result<Self, String> {
         use symphonia::core::codecs::{CODEC_TYPE_AAC, CodecParameters, Decoder, DecoderOptions};
 
-        let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-        let size = file.metadata().map_err(|error| error.to_string())?.len();
+        let (file, size) = open_video(path).map_err(|error| error.to_string())?;
+
         let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size)
             .map_err(|error| error.to_string())?;
         let track = mp4
@@ -547,8 +561,8 @@ impl rodio::Source for AacTrack {
 /// The codec and profile of the MP4's sound track, such as "aac (SBR)", or
 /// `None` when there is no sound track.
 fn sound_codec(path: &Path) -> Option<String> {
-    let file = std::fs::File::open(path).ok()?;
-    let size = file.metadata().ok()?.len();
+    let (file, size) = open_video(path).ok()?;
+
     let mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size).ok()?;
     let track = mp4
         .tracks()
@@ -1154,11 +1168,11 @@ impl Player {
 /// a cached baseline H.264 + AAC MP4 so it plays inside ZapFast Plus instead of
 /// launching an external OS player. Uses GPU `-hwaccel auto` with CPU fallback.
 fn transcode_to_playable_mp4(source: &Path) -> Option<PathBuf> {
-    if crate::ffmpeg::ensure_available().is_err() {
-        return None;
-    }
     let meta = std::fs::metadata(source).ok()?;
-    if meta.len() < 64 {
+    if crate::archive::once::protected(source)
+        || meta.len() < 64
+        || crate::ffmpeg::ensure_available().is_err()
+    {
         return None;
     }
     let key = {
@@ -1225,11 +1239,10 @@ fn transcode_to_playable_mp4(source: &Path) -> Option<PathBuf> {
             && out.status.success()
             && tmp.is_file()
             && tmp.metadata().is_ok_and(|m| m.len() > 256)
+            && (std::fs::rename(&tmp, &cached).is_ok() || cached.is_file())
         {
-            if std::fs::rename(&tmp, &cached).is_ok() || cached.is_file() {
-                let _ = std::fs::remove_file(&tmp);
-                return Some(cached);
-            }
+            let _ = std::fs::remove_file(&tmp);
+            return Some(cached);
         }
         let _ = std::fs::remove_file(&tmp);
     }
@@ -1450,8 +1463,7 @@ const FFMPEG_STREAM_FPS: f64 = 30.0;
 fn run_ffmpeg_raw_stream(
     path: &Path,
     from: Duration,
-    out_w: u32,
-    out_h: u32,
+    (out_w, out_h): (u32, u32),
     hwaccel: bool,
     clock_ms: &AtomicU64,
     frames: &SyncSender<Delivery>,
@@ -1562,17 +1574,21 @@ fn decode_via_ffmpeg(
     frames: &SyncSender<Delivery>,
     waker: &Waker,
 ) -> bool {
-    if out_w == 0 || out_h == 0 || !crate::ffmpeg::available() {
+    if crate::archive::once::protected(path)
+        || out_w == 0
+        || out_h == 0
+        || !crate::ffmpeg::available()
+    {
         return false;
     }
     if matches!(
-        run_ffmpeg_raw_stream(path, from, out_w, out_h, true, clock_ms, frames, waker),
+        run_ffmpeg_raw_stream(path, from, (out_w, out_h), true, clock_ms, frames, waker),
         Ok(n) if n > 0
     ) {
         return true;
     }
     matches!(
-        run_ffmpeg_raw_stream(path, from, out_w, out_h, false, clock_ms, frames, waker),
+        run_ffmpeg_raw_stream(path, from, (out_w, out_h), false, clock_ms, frames, waker),
         Ok(n) if n > 0
     )
 }
@@ -1587,8 +1603,8 @@ fn decode(
     frames: &SyncSender<Delivery>,
     waker: &Waker,
 ) -> Result<(), String> {
-    let file = std::fs::File::open(path).map_err(|error| error.to_string())?;
-    let size = file.metadata().map_err(|error| error.to_string())?.len();
+    let (file, size) = open_video(path).map_err(|error| error.to_string())?;
+
     let mut mp4 = mp4::Mp4Reader::read_header(std::io::BufReader::new(file), size)
         .map_err(|error| format!("not a readable MP4: {error}"))?;
     let duration = mp4.duration();

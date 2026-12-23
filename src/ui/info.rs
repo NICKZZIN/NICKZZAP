@@ -1354,12 +1354,11 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown, window: f32, photo: 
             if name.to_lowercase().contains(&needle) {
                 return true;
             }
-            if let Some(phone) = crate::model::phone_of(member) {
-                if phone.contains(&needle)
-                    || (!needle_digits.is_empty() && phone.contains(&needle_digits))
-                {
-                    return true;
-                }
+            if let Some(phone) = crate::model::phone_of(member)
+                && (phone.contains(&needle)
+                    || (!needle_digits.is_empty() && phone.contains(&needle_digits)))
+            {
+                return true;
             }
             false
         })
@@ -1771,10 +1770,10 @@ fn members(app: &mut App, ui: &mut egui::Ui, shown: &Shown, window: f32, photo: 
                 }
             }
         });
-    if let Some(toggled) = toggled_selection {
-        if !app.gb.group_member_selected.remove(&toggled) {
-            app.gb.group_member_selected.insert(toggled);
-        }
+    if let Some(toggled) = toggled_selection
+        && !app.gb.group_member_selected.remove(&toggled)
+    {
+        app.gb.group_member_selected.insert(toggled);
     }
     app.info_members = Some((id.to_owned(), members));
     if let Some((member, change)) = chosen {

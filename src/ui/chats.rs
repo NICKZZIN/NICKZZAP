@@ -14,10 +14,13 @@ use super::widgets;
 pub fn show(app: &mut App, ui: &mut egui::Ui) {
     search_keyboard(app, ui);
     let palette = app.palette;
+    // A saved or dragged sidebar must leave room for the group composer,
+    // including its controls, at the current window size.
+    let max_width = (ui.available_width() - 320.0).clamp(260.0, 520.0);
     let panel = egui::Panel::left("chats")
         .resizable(true)
         .default_size(app.settings.sidebar_width)
-        .size_range(260.0..=520.0)
+        .size_range(260.0..=max_width)
         .show_separator_line(false)
         .frame(
             Frame::new()

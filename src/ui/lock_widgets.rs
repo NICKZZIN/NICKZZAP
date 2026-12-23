@@ -610,31 +610,32 @@ pub fn show_pattern_grid_localized(
                     }
                 }
 
-                if state.dragging && response.dragged() {
-                    if let Some(pos) = pointer_pos {
-                        let moved_far = state
-                            .press_pos
-                            .is_some_and(|start| start.distance(pos) > 6.0);
-                        let hit = hit_pattern_node(rect, pos);
-                        if moved_far || (hit.is_some() && hit != state.start_node) {
-                            if !state.drag_moved {
-                                // Promote a press that began over an existing click pattern
-                                // when the user actually drags across dots.
-                                if let Some(start) = state.start_node
-                                    && nodes.len() >= MIN_PATTERN_NODES
-                                {
-                                    nodes.clear();
-                                    append_pattern_node(nodes, start);
-                                }
+                if state.dragging
+                    && response.dragged()
+                    && let Some(pos) = pointer_pos
+                {
+                    let moved_far = state
+                        .press_pos
+                        .is_some_and(|start| start.distance(pos) > 6.0);
+                    let hit = hit_pattern_node(rect, pos);
+                    if moved_far || (hit.is_some() && hit != state.start_node) {
+                        if !state.drag_moved {
+                            // Promote a press that began over an existing click pattern
+                            // when the user actually drags across dots.
+                            if let Some(start) = state.start_node
+                                && nodes.len() >= MIN_PATTERN_NODES
+                            {
+                                nodes.clear();
+                                append_pattern_node(nodes, start);
                             }
-                            state.drag_moved = true;
-                            state.last_was_drag = true;
                         }
-                        if let Some(node) = hit
-                            && (state.drag_moved || nodes.is_empty())
-                        {
-                            append_pattern_node(nodes, node);
-                        }
+                        state.drag_moved = true;
+                        state.last_was_drag = true;
+                    }
+                    if let Some(node) = hit
+                        && (state.drag_moved || nodes.is_empty())
+                    {
+                        append_pattern_node(nodes, node);
                     }
                 }
 

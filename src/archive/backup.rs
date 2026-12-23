@@ -207,7 +207,7 @@ fn export_backup_with_optional_key(
         } else {
             zip::CompressionMethod::Deflated
         };
-        write_file_to_zip(&mut zip, "archive.db", &exported_db, db_method)?;
+        write_file_to_zip(&mut zip, "archive.db", &exported_db, db_method, None)?;
 
         if statuses_file.is_file() {
             write_file_to_zip(
@@ -215,6 +215,7 @@ fn export_backup_with_optional_key(
                 "statuses.json",
                 statuses_file,
                 zip::CompressionMethod::Deflated,
+                export_key.as_deref(),
             )?;
             has_statuses = true;
         }
@@ -225,12 +226,18 @@ fn export_backup_with_optional_key(
                 stickers_dir,
                 "stickers",
                 zip::CompressionMethod::Stored,
+                export_key.as_deref(),
             )?;
         }
 
         if options.include_media && media_dir.is_dir() {
-            media_files =
-                add_dir_to_zip(&mut zip, media_dir, "media", zip::CompressionMethod::Stored)?;
+            media_files = add_dir_to_zip(
+                &mut zip,
+                media_dir,
+                "media",
+                zip::CompressionMethod::Stored,
+                export_key.as_deref(),
+            )?;
         }
 
         let manifest = BackupManifest {
@@ -419,9 +426,11 @@ pub(crate) fn prepare_restore_with_key(
         let mut extracted_statuses_file: Option<PathBuf> = None;
 
         for index in 0..zip.len() {
-            let mut entry = zip
-                .by_index(index)
-                .map_err(|e| format!("Could not read ZIP entry {index}: {e}"))?;
+            let mut entry = match &backup_key {
+                Some(key) => zip.by_index_decrypt(index, &key[..]),
+                None => zip.by_index(index),
+            }
+            .map_err(|e| format!("Could not read ZIP entry {index}: {e}"))?;
             if entry.is_dir() {
                 continue;
             }
@@ -449,7 +458,11 @@ pub(crate) fn prepare_restore_with_key(
                     fs::create_dir_all(parent)
                         .map_err(|e| format!("Could not create media staging dir: {e}"))?;
                 }
-                copy_zip_file(&mut entry, &dst)?;
+                if super::once::protected(&dst) {
+                    super::once::restore(&dst, &mut entry)?;
+                } else {
+                    copy_zip_file(&mut entry, &dst)?;
+                }
                 extracted_media_dir = Some(staging_dir.join("media"));
             }
         }
@@ -466,7 +479,7 @@ pub(crate) fn prepare_restore_with_key(
 
     if result.is_err() {
         let _ = fs::remove_file(&staged_db);
-        let _ = fs::remove_dir_all(&staging_dir);
+        cleanup_restore(&staging_dir);
     }
     result
 }
@@ -565,7 +578,7 @@ pub fn finalize_restore_files(
         _ => 0,
     };
 
-    let _ = fs::remove_dir_all(&prepared.staging_dir);
+    cleanup_restore(&prepared.staging_dir);
 
     let total_bytes = fs::metadata(target_db).map(|m| m.len()).unwrap_or(0);
 
@@ -580,10 +593,23 @@ pub fn finalize_restore_files(
     })
 }
 
+fn cleanup_restore(dir: &Path) {
+    let media = dir.join("media");
+    if media.is_dir()
+        && fs::read_dir(&media).is_ok_and(|mut entries| {
+            entries.any(|e| e.is_ok_and(|e| super::once::protected(&e.path())))
+        })
+        && let Ok(identity) = super::encryption::archive_key_identity(&media.join("key"))
+    {
+        let _ = super::encryption::forget_archive_key(&identity);
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 /// Cleans up a [`PreparedRestore`] if the caller aborts before finalizing.
 pub fn discard_prepared_restore(prepared: &PreparedRestore) {
     let _ = fs::remove_file(&prepared.staged_db);
-    let _ = fs::remove_dir_all(&prepared.staging_dir);
+    cleanup_restore(&prepared.staging_dir);
 }
 
 // ---------------------------------------------------------------------------
@@ -641,12 +667,12 @@ pub(super) fn hex_encode(bytes: &[u8]) -> String {
 }
 
 pub(super) fn hex_decode(text: &str) -> Result<Vec<u8>, String> {
-    if text.len() % 2 != 0 {
+    if !text.len().is_multiple_of(2) {
         return Err("Invalid hex string length".into());
     }
     let mut out = Vec::with_capacity(text.len() / 2);
     let bytes = text.as_bytes();
-    for pair in bytes.chunks_exact(2) {
+    for pair in bytes.as_chunks::<2>().0 {
         let s = std::str::from_utf8(pair).map_err(|_| "Invalid UTF-8 in hex string".to_owned())?;
         let val = u8::from_str_radix(s, 16).map_err(|_| "Invalid hex character".to_owned())?;
         out.push(val);
@@ -849,7 +875,7 @@ pub(super) fn validate_all_zip_entries<R: Read + io::Seek>(
     const S_IFLNK: u32 = 0o120000;
     for index in 0..zip.len() {
         let entry = zip
-            .by_index(index)
+            .by_index_raw(index)
             .map_err(|e| format!("Could not inspect ZIP entry {index}: {e}"))?;
         let raw_name = entry
             .name()
@@ -918,16 +944,22 @@ pub(super) fn write_file_to_zip<W: Write + io::Seek>(
     entry_name: &str,
     source: &Path,
     method: zip::CompressionMethod,
+    key: Option<&[u8; 32]>,
 ) -> Result<(), String> {
     let mut file = fs::File::open(source)
         .map_err(|e| format!("Could not open {} for packing: {e}", source.display()))?;
-    zip.start_file(
-        entry_name,
-        SimpleFileOptions::default()
-            .large_file(true)
-            .compression_method(method),
-    )
-    .map_err(|e| format!("Could not start ZIP entry {entry_name}: {e}"))?;
+    let mut options = SimpleFileOptions::default()
+        .large_file(true)
+        .compression_method(method);
+    if let Some(key) = key {
+        options = options.with_aes_encryption_bytes(zip::AesMode::Aes256, key);
+    }
+    zip.start_file(entry_name, options)
+        .map_err(|e| format!("Could not start ZIP entry {entry_name}: {e}"))?;
+    if super::once::protected(source) {
+        let bytes = super::once::read(source).map_err(|e| e.to_string())?;
+        return zip.write_all(&bytes).map_err(|e| e.to_string());
+    }
     io::copy(&mut file, zip).map_err(|e| format!("Could not write ZIP entry {entry_name}: {e}"))?;
     Ok(())
 }
@@ -937,6 +969,7 @@ fn add_dir_to_zip<W: Write + io::Seek>(
     root: &Path,
     zip_prefix: &str,
     method: zip::CompressionMethod,
+    key: Option<&[u8; 32]>,
 ) -> Result<usize, String> {
     let mut files = Vec::new();
     collect_regular_files(root, root, &mut files)?;
@@ -944,8 +977,11 @@ fn add_dir_to_zip<W: Write + io::Seek>(
     let mut count = 0usize;
     for rel in files {
         let full = root.join(&rel);
+        if key.is_none() && super::once::protected(&full) {
+            continue;
+        }
         let entry_name = format!("{zip_prefix}/{}", path_to_zip_slashes(&rel)?);
-        write_file_to_zip(zip, &entry_name, &full, method)?;
+        write_file_to_zip(zip, &entry_name, &full, method, key)?;
         count += 1;
     }
     Ok(count)
@@ -1012,8 +1048,13 @@ fn copy_dir_recursive(src: &Path, dst: &Path, overwrite: bool) -> Result<usize, 
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Could not create directory {}: {e}", parent.display()))?;
         }
-        fs::copy(&from, &to)
-            .map_err(|e| format!("Could not restore file {}: {e}", to.display()))?;
+        if super::once::protected(&from) {
+            let bytes = super::once::read(&from).map_err(|e| e.to_string())?;
+            super::once::store(&to, &bytes).map_err(|e| e.to_string())?;
+        } else {
+            fs::copy(&from, &to)
+                .map_err(|e| format!("Could not restore file {}: {e}", to.display()))?;
+        }
         copied += 1;
     }
     Ok(copied)
@@ -1101,6 +1142,7 @@ mod tests {
         fs::create_dir_all(&src_media).unwrap();
         fs::create_dir_all(&src_stickers).unwrap();
         fs::write(src_media.join("photo.jpg"), b"jpeg-payload").unwrap();
+        fs::write(src_media.join("thumb.jpg"), b"thumbnail-payload").unwrap();
         fs::write(src_stickers.join("pack1.webp"), b"webp-payload").unwrap();
         fs::write(&src_statuses, br#"[{"id":"s1"}]"#).unwrap();
 
@@ -1135,11 +1177,21 @@ mod tests {
         assert!(exported.encrypted);
         assert_eq!(exported.chat_count, 2);
         assert_eq!(exported.message_count, 3);
-        assert_eq!(exported.media_files, 1);
+        assert_eq!(exported.media_files, 2);
         assert_eq!(exported.sticker_files, 1);
         assert!(exported.total_bytes > 0);
         drop(src_archive);
 
+        let mut zip = zip::ZipArchive::new(fs::File::open(&bundle).unwrap()).unwrap();
+        for name in zip
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect::<Vec<_>>()
+        {
+            if name != "manifest.json" && name != "archive.db" {
+                assert!(zip.by_name(&name).is_err(), "{name}");
+            }
+        }
         // Wrong passphrase must be rejected before creating persistent files.
         let dst_dir = tempfile::tempdir().unwrap();
         let dst_db = dst_dir.path().join("archive.db");
@@ -1170,7 +1222,11 @@ mod tests {
                 .unwrap();
         assert_eq!(restored.chat_count, 2);
         assert_eq!(restored.message_count, 3);
-        assert_eq!(restored.media_files, 1);
+        assert_eq!(restored.media_files, 2);
+        assert_eq!(
+            fs::read(dst_media.join("thumb.jpg")).unwrap(),
+            b"thumbnail-payload"
+        );
         assert_eq!(restored.sticker_files, 1);
         assert!(!prepared.staging_dir.exists());
         assert!(!prepared.staged_db.exists());

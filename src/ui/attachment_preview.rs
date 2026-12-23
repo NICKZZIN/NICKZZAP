@@ -440,19 +440,18 @@ pub fn show(app: &mut App, ui: &mut egui::Ui) {
                 close = true;
             }
         }
-        if let Some(size) = selected_size {
-            let size_color = if exceeds_limit {
+        // Metadata arrives asynchronously. Always allocate the label so the
+        // Edit and Close buttons keep their IDs across clicks and cropper focus returns.
+        theme::text(
+            ui,
+            selected_size.map(crate::util::bytes).unwrap_or_default(),
+            theme::tabular(fastframe_fonts::Weight::Medium, 12.0),
+            if exceeds_limit {
                 palette.danger
             } else {
                 palette.secondary
-            };
-            theme::text(
-                ui,
-                crate::util::bytes(size),
-                theme::tabular(fastframe_fonts::Weight::Medium, 12.0),
-                size_color,
-            );
-        }
+            },
+        );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.add_space(8.0);
             if theme::icon_button(

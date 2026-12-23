@@ -69,7 +69,10 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 Dialog::ConfirmRemoveStickerPack { .. } => 380.0,
                 Dialog::StickerPack => 420.0,
                 Dialog::StickerMaker => {
-                    500.0_f32.min((ui.ctx().content_rect().width() - 48.0).max(260.0))
+                    let width = ui.ctx().content_rect().width();
+                    (width * 0.65)
+                        .clamp(560.0, 680.0)
+                        .min((width - 36.0).max(260.0))
                 }
                 Dialog::Forward { .. } => {
                     let width = ui.ctx().content_rect().width();
@@ -1569,7 +1572,7 @@ fn sticker_pack(app: &mut App, ui: &mut egui::Ui) {
 }
 
 /// Height of the sticker maker's picture area.
-const MAKER_VIEW: f32 = 300.0;
+const MAKER_VIEW: f32 = 340.0;
 
 /// Full sticker creator: pick a static image, animated GIF/WebP, or video,
 /// adjust square crop (and trim range for videos), generate the 512x512 WebP,
@@ -1579,11 +1582,17 @@ fn sticker_maker(app: &mut App, ui: &mut egui::Ui) {
     let locale = app.locale;
     title(ui, app, &gettext(locale, "Create sticker"));
 
-    let max_scroll_height = (ui.ctx().content_rect().height() - 140.0).max(180.0);
+    let max_scroll_height = (ui.ctx().content_rect().height() - 120.0).clamp(240.0, 760.0);
     egui::ScrollArea::vertical()
         .id_salt("sticker-maker-scroll")
         .max_height(max_scroll_height)
+        .min_scrolled_height(max_scroll_height)
         .auto_shrink([false, true])
+        .scroll_source(egui::scroll_area::ScrollSource {
+            scroll_bar: true,
+            drag: egui::scroll_area::DragScroll::Never,
+            mouse_wheel: true,
+        })
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
         .show(ui, |ui| {
             super::login::apply_keyboard_scroll(ui, max_scroll_height);
@@ -1684,7 +1693,7 @@ fn sticker_maker_body(app: &mut App, ui: &mut egui::Ui) {
     // Stage 3: sticker created — show live preview + "Add to WhatsApp".
     if let Some(created) = draft.created.clone() {
         ui.add_space(6.0);
-        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 240.0), Sense::hover());
+        let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), 280.0), Sense::hover());
         if ui.is_rect_visible(area) {
             ui.painter()
                 .rect_filled(area, CornerRadius::same(theme::RADIUS), palette.surface);
@@ -1694,7 +1703,7 @@ fn sticker_maker_body(app: &mut App, ui: &mut egui::Ui) {
                 Stroke::new(1.0, palette.outline),
                 egui::StrokeKind::Inside,
             );
-            let preview_rect = egui::Rect::from_center_size(area.center(), vec2(204.0, 204.0));
+            let preview_rect = egui::Rect::from_center_size(area.center(), vec2(244.0, 244.0));
             if created.animated {
                 let audio_sync = created.audio_path.as_ref().and_then(|_| {
                     let status = app.player.status("sticker-maker-preview");
@@ -1909,7 +1918,7 @@ fn sticker_maker_body(app: &mut App, ui: &mut egui::Ui) {
 
     // Stage 2: interactive crop, video trim, real-time live preview, transparency, pack name, emojis, and create button.
     let view_height = if draft.kind == StickerSourceKind::Video {
-        220.0
+        280.0
     } else {
         MAKER_VIEW
     };

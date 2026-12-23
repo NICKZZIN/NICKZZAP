@@ -1381,6 +1381,42 @@ mod idle_tests {
     }
 
     #[test]
+    fn a_wide_saved_sidebar_leaves_the_group_composer_on_screen() {
+        let root = tempfile::tempdir().unwrap();
+        let mut app = App::headless(
+            crate::paths::AppDirs::under(root.path()),
+            crate::settings::Settings::default(),
+        )
+        .0;
+        app.link = LinkStatus::Connected;
+        app.settings.sidebar_width = 520.0;
+        let chat = crate::model::Chat::new("123@g.us".into(), "Group".into());
+        app.open_chat = Some(chat.id.clone());
+        app.chats.push(chat);
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for width in [1180., 750., 620., 900.] {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 780.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| show(&mut app, ui),
+            );
+            let pill = ctx
+                .data(|d| d.get_temp::<egui::Rect>(conversation::composer_pill_id()))
+                .unwrap();
+            assert!(
+                pill.right() <= width - 7.0 && pill.width() > 270.0,
+                "{width}: {pill:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_narrow_window_shows_the_list_or_the_chat_with_a_way_back() {
         let root = tempfile::tempdir().unwrap();
         let mut app = App::headless(

@@ -346,7 +346,7 @@ impl StickerPreview {
         let bytes = if lottie {
             None
         } else {
-            std::fs::read(&path).ok()
+            crate::archive::once::read(&path).ok()
         };
         Self {
             animated: lottie || bytes.as_deref().is_some_and(crate::animation::webp_moves),

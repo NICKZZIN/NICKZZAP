@@ -136,7 +136,21 @@ impl egui::load::ImageLoader for BoundedImageLoader {
                 let _ = std::thread::Builder::new()
                     .name("zapfast-image-decode".into())
                     .spawn(move || {
-                        let result = decode_bounded_image_bytes(&bytes, max_side).map(Arc::new);
+                        let path = uri_owned.strip_prefix("file://").map(|p| {
+                            #[cfg(windows)]
+                            let p = p.strip_prefix('/').unwrap_or(p);
+                            std::path::Path::new(p)
+                        });
+                        let result = if let Some(path) =
+                            path.filter(|p| crate::archive::once::protected(p))
+                        {
+                            crate::archive::once::read(path)
+                                .map_err(|e| e.to_string())
+                                .and_then(|data| decode_bounded_image_bytes(&data, max_side))
+                        } else {
+                            decode_bounded_image_bytes(&bytes, max_side)
+                        }
+                        .map(Arc::new);
                         let repaint = {
                             let mut guard = cache
                                 .lock()
@@ -196,7 +210,7 @@ impl egui::load::ImageLoader for BoundedImageLoader {
     }
 }
 
-/// Installs [`BoundedImageLoader`] so static raster images are always bounded
+/// Installs `BoundedImageLoader` so static raster images are always bounded
 /// to `max_texture_side` before GPU upload.
 pub fn install_bounded_image_loader(ctx: &egui::Context) {
     if !ctx.is_loader_installed(BoundedImageLoader::ID) {

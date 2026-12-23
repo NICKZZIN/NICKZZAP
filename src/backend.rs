@@ -1486,6 +1486,9 @@ pub enum Event {
         error: Option<String>,
     },
     Link(LinkStatus),
+    /// WhatsApp rejected an opt-in mobile View-Once pairing with 401; worker
+    /// switched back to safe Desktop Web mode automatically.
+    ViewOncePairingFallback,
     /// Linked account identity.
     Me {
         id: String,

@@ -624,18 +624,17 @@ fn clip_length(samples: usize) -> Duration {
 /// Decodes a file to mono 48 kHz samples. OGG/Opus uses `voice`; other
 /// supported formats use rodio.
 fn decode_file(path: &Path) -> Result<Vec<f32>, String> {
-    let bytes =
-        std::fs::read(path).map_err(|error| format!("Could not read the audio: {error}"))?;
+    let bytes = crate::archive::once::read(path)
+        .map_err(|error| format!("Could not read the audio: {error}"))?;
     if bytes.starts_with(b"OggS")
         && let Ok(samples) = voice::decode(&bytes)
     {
         return Ok(samples);
     }
-    let file =
-        std::fs::File::open(path).map_err(|error| format!("Could not read the audio: {error}"))?;
-    // From a file, so the decoder knows its length and may seek: an M4A whose
-    // index (moov) follows its audio, as many recorders write it, needs both.
-    let decoder = rodio::Decoder::try_from(file)
+    let decoder = rodio::Decoder::builder()
+        .with_byte_len(bytes.len() as u64)
+        .with_data(std::io::Cursor::new(bytes))
+        .build()
         .map_err(|error| format!("Could not decode the audio: {error}"))?;
     let channels = decoder.channels().get();
     let rate = decoder.sample_rate().get();

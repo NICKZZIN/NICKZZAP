@@ -192,6 +192,7 @@ fn export_transfer_with_optional_key(
             "history.db",
             &history_db,
             zip::CompressionMethod::Stored,
+            None,
         )?;
 
         for (bundle_rel, src_file) in &media_sources {
@@ -200,6 +201,7 @@ fn export_transfer_with_optional_key(
                 bundle_rel,
                 src_file,
                 zip::CompressionMethod::Stored,
+                Some(&transfer_key),
             )?;
         }
 
@@ -326,7 +328,7 @@ pub fn import_transfer_merge(
 
     for index in 0..zip.len() {
         let mut entry = zip
-            .by_index(index)
+            .by_index_decrypt(index, &transfer_key[..])
             .map_err(|e| format!("Could not inspect transfer ZIP entry {index}: {e}"))?;
         if entry.is_dir() {
             continue;
@@ -343,15 +345,19 @@ pub fn import_transfer_merge(
         let bundle_key = format!("media/{file_name}");
         let dest_file = dest_media_dir.join(&file_name);
         if !dest_file.exists() {
-            let mut tmp = tempfile::NamedTempFile::new_in(dest_media_dir)
-                .map_err(|e| format!("Could not stage extracted media file: {e}"))?;
-            io::copy(&mut entry, tmp.as_file_mut())
-                .map_err(|e| format!("Could not extract media file {file_name}: {e}"))?;
-            tmp.as_file()
-                .sync_all()
-                .map_err(|e| format!("Could not flush media file {file_name}: {e}"))?;
-            tmp.persist(&dest_file)
-                .map_err(|e| format!("Could not save media file {file_name}: {}", e.error))?;
+            if super::once::protected(&dest_file) {
+                super::once::restore(&dest_file, &mut entry)?;
+            } else {
+                let mut tmp = tempfile::NamedTempFile::new_in(dest_media_dir)
+                    .map_err(|e| format!("Could not stage extracted media file: {e}"))?;
+                io::copy(&mut entry, tmp.as_file_mut())
+                    .map_err(|e| format!("Could not extract media file {file_name}: {e}"))?;
+                tmp.as_file()
+                    .sync_all()
+                    .map_err(|e| format!("Could not flush media file {file_name}: {e}"))?;
+                tmp.persist(&dest_file)
+                    .map_err(|e| format!("Could not save media file {file_name}: {}", e.error))?;
+            }
             media_copied += 1;
         }
         extracted_media.insert(bundle_key, dest_file);
@@ -524,7 +530,12 @@ fn resolve_and_register_media(
     let result = resolved.and_then(|file_path| {
         let hash = sha256_file(&file_path).ok()?;
         let ext = safe_extension(&file_path);
-        let file_name = format!("{hash}.{ext}");
+        let prefix = if super::once::protected(&file_path) {
+            ".zf-once-"
+        } else {
+            ""
+        };
+        let file_name = format!("{prefix}{hash}.{ext}");
         let bundle_rel = format!("media/{file_name}");
         media_map.entry(bundle_rel.clone()).or_insert(file_name);
         media_sources.entry(bundle_rel.clone()).or_insert(file_path);
@@ -1536,7 +1547,7 @@ mod tests {
             .unwrap()
             .unwrap();
         src_archive
-            .set_chat_labels(chat_a, &[label.id.clone()])
+            .set_chat_labels(chat_a, std::slice::from_ref(&label.id))
             .unwrap();
         drop(src_archive);
 
@@ -1573,6 +1584,7 @@ mod tests {
             assert_eq!(manifest.media_map.len(), 4);
             for (k, v) in &manifest.media_map {
                 assert!(k.starts_with("media/"));
+                assert!(zip.by_name(k).is_err());
                 assert!(!v.contains('/'));
                 assert!(!v.contains('\\'));
             }

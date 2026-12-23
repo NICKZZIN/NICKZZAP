@@ -4,7 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -16,8 +16,8 @@ pub use fastframe_update::{
 use fastframe_update::{MacConfig, ReqwestTransport, UpdateConfig};
 use sha2::{Digest, Sha256};
 
-/// ZapFast Plus fork releases; pointed at the personal fork so official
-/// upstream releases never overwrite fork builds.
+/// NICKZZAP releases; pointed exclusively at `NICKZZIN/NICKZZAP` so upstream
+/// releases never prompt or overwrite builds from this repository.
 pub const CONFIG: UpdateConfig = UpdateConfig {
     legacy_names: &[],
     macos: MacConfig {
@@ -25,21 +25,31 @@ pub const CONFIG: UpdateConfig = UpdateConfig {
         executable_names: &["zapfast"],
         legacy_bundle_names: &["ZapFast.app", "FastsApp.app"],
     },
-    publisher_key: Some(include_str!("../assets/update-public-key.hex").trim_ascii()),
+    publisher_key: None,
     additional_publisher_keys: &[],
     ..UpdateConfig::new(
-        "lucasapolinarioo/zapfast-plus",
+        "NICKZZIN/NICKZZAP",
         "ZapFast Plus",
         "zapfast",
         env!("CARGO_PKG_VERSION"),
     )
 };
 
-/// How a non-fastframe-managed copy (such as a user-installed Linux binary,
-/// `.deb`, `.rpm`, Flatpak, or non-writable Linux install) downloads and applies
-/// a release automatically without touching user data.
+/// How an installation downloads and applies a SHA-256-verified release asset
+/// from `NICKZZIN/NICKZZAP` GitHub Releases without touching user data.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DistroStrategy {
+    /// Windows MSI per-user installation (`zapfast-installer.txt` present beside `zapfast.exe`).
+    WindowsMsi {
+        install_dir: PathBuf,
+        executable: PathBuf,
+        arch: &'static str,
+    },
+    /// Windows portable installation updated from the release `.zip`.
+    WindowsPortableZip {
+        executable: PathBuf,
+        arch: &'static str,
+    },
     /// Writable Linux binary outside system directories (e.g. `~/.local/bin/zapfast`).
     LinuxUserBinary {
         executable: PathBuf,
@@ -204,6 +214,14 @@ pub fn platform_label(
             .map(|d| format!("Linux · {d}"))
             .unwrap_or_else(|| "Linux".to_owned());
         return match plan.strategy {
+            DistroStrategy::WindowsMsi { arch, .. } => {
+                crate::i18n::gettext(locale, "Windows · MSI Installer ({arch})")
+                    .replace("{arch}", arch)
+            }
+            DistroStrategy::WindowsPortableZip { arch, .. } => {
+                crate::i18n::gettext(locale, "Windows · Portable (.zip, {arch})")
+                    .replace("{arch}", arch)
+            }
             DistroStrategy::LinuxDeb { .. } => {
                 crate::i18n::gettext(locale, "{distro} · .deb package ({arch})")
                     .replace("{distro}", &distro_tag)
@@ -331,7 +349,40 @@ pub fn detect_distro_plan() -> Option<DistroPlan> {
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn detect_distro_plan() -> Option<DistroPlan> {
+    let arch = match std::env::consts::ARCH {
+        "x86_64" => "x86_64",
+        "aarch64" => "aarch64",
+        _ => return None,
+    };
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.canonicalize().ok().or(Some(p)))?;
+    let install_dir = exe.parent()?.to_path_buf();
+    if install_dir.join("zapfast-installer.txt").is_file() {
+        return Some(DistroPlan {
+            label: format!("Windows · MSI Installer ({arch})"),
+            strategy: DistroStrategy::WindowsMsi {
+                install_dir,
+                executable: exe,
+                arch,
+            },
+        });
+    }
+    if is_parent_writable(&exe) {
+        return Some(DistroPlan {
+            label: format!("Windows · Portable (.zip, {arch})"),
+            strategy: DistroStrategy::WindowsPortableZip {
+                executable: exe,
+                arch,
+            },
+        });
+    }
+    None
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn detect_distro_plan() -> Option<DistroPlan> {
     None
 }
@@ -347,7 +398,7 @@ fn command_owns_file(program: &str, args: &[&str], path: &Path) -> bool {
         .is_ok_and(|status| status.success())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn is_parent_writable(path: &Path) -> bool {
     let Some(parent) = path.parent() else {
         return false;
@@ -366,6 +417,13 @@ fn is_parent_writable(path: &Path) -> bool {
 pub fn distro_asset_candidates(version: &str, strategy: &DistroStrategy) -> Vec<String> {
     let clean = version.trim_start_matches('v');
     match strategy {
+        DistroStrategy::WindowsMsi { arch, .. } => vec![
+            format!("zapfast-v{clean}-{arch}-pc-windows-msvc.msi"),
+            format!("zapfast-v{clean}-{arch}-pc-windows-msvc.zip"),
+        ],
+        DistroStrategy::WindowsPortableZip { arch, .. } => {
+            vec![format!("zapfast-v{clean}-{arch}-pc-windows-msvc.zip")]
+        }
         DistroStrategy::LinuxUserBinary { arch, .. } => vec![
             format!("zapfast-v{clean}-{arch}-unknown-linux-gnu.tar.gz"),
             format!("zapfast-{clean}-{arch}.AppImage"),
@@ -526,8 +584,18 @@ pub fn download_distro_update(
         );
     }
 
-    // If the release lacked a .deb/.rpm and we fell back to an AppImage, adjust strategy.
-    let strategy = if asset.name.ends_with(".AppImage") {
+    // If a Windows MSI release asset was unavailable and fell back to the portable .zip,
+    // or a Linux .deb/.rpm fell back to an AppImage, adjust the apply strategy accordingly.
+    let strategy = if asset.name.ends_with(".zip")
+        && let DistroStrategy::WindowsMsi {
+            executable, arch, ..
+        } = &plan.strategy
+    {
+        DistroStrategy::WindowsPortableZip {
+            executable: executable.clone(),
+            arch: *arch,
+        }
+    } else if asset.name.ends_with(".AppImage") {
         match &plan.strategy {
             DistroStrategy::LinuxAppImageFallback { dest_dir, arch } => {
                 DistroStrategy::LinuxAppImageFallback {
@@ -683,6 +751,9 @@ pub fn apply_distro_update(prepared: DistroPrepared, arguments: Vec<String>) -> 
                 shell_quote(&target.to_string_lossy()),
             ));
         }
+        DistroStrategy::WindowsMsi { .. } | DistroStrategy::WindowsPortableZip { .. } => {
+            return Err(anyhow!("Windows update strategy cannot run on Linux."));
+        }
     }
 
     fs::write(&script_path, script)?;
@@ -697,7 +768,142 @@ pub fn apply_distro_update(prepared: DistroPrepared, arguments: Vec<String>) -> 
     Ok(())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+pub fn apply_distro_update(prepared: DistroPrepared, arguments: Vec<String>) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let pid = std::process::id();
+    let staged = strip_verbatim_prefix(&prepared.staged_file);
+    let staging = strip_verbatim_prefix(&prepared.staging_dir);
+    let ps_quote = |s: &str| format!("'{}'", s.replace('\'', "''"));
+    let formatted_args = if arguments.is_empty() {
+        String::new()
+    } else {
+        let items = arguments
+            .iter()
+            .map(|a| ps_quote(a))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(" -ArgumentList @({items})")
+    };
+
+    let mut script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         for ($i = 0; $i -lt 150; $i++) {{\n\
+           if (-not (Get-Process -Id {pid} -ErrorAction SilentlyContinue)) {{ break }}\n\
+           Start-Sleep -Milliseconds 200\n\
+         }}\n"
+    );
+
+    match prepared.strategy {
+        DistroStrategy::WindowsMsi {
+            install_dir,
+            executable,
+            ..
+        } => {
+            let install_dir = strip_verbatim_prefix(&install_dir);
+            let executable = strip_verbatim_prefix(&executable);
+            let msi_prop = format!(
+                "INSTALLFOLDER=\"{}\"",
+                install_dir.to_string_lossy().replace('"', "\"\"")
+            );
+            script.push_str(&format!(
+                "$msiArgs = @('/i', {}, '/qn', '/norestart', {})\n\
+                 $p = Start-Process -FilePath 'msiexec.exe' -ArgumentList $msiArgs -Wait -PassThru -WindowStyle Hidden\n\
+                 Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction SilentlyContinue\n\
+                 if ($p.ExitCode -eq 0 -or $p.ExitCode -eq 3010) {{\n\
+                   Start-Process -FilePath {}{formatted_args}\n\
+                 }}\n",
+                ps_quote(&staged.to_string_lossy()),
+                ps_quote(&msi_prop),
+                ps_quote(&staging.to_string_lossy()),
+                ps_quote(&executable.to_string_lossy()),
+            ));
+        }
+        DistroStrategy::WindowsPortableZip { executable, .. } => {
+            let executable = strip_verbatim_prefix(&executable);
+            let unpacked = staging.join("unpacked");
+            extract_zip_archive(&staged, &unpacked)?;
+            let new_bin = find_binary_named(&unpacked, "zapfast.exe")
+                .ok_or_else(|| anyhow!("zapfast.exe not found in downloaded .zip package"))?;
+            let backup = executable.with_extension("prev.exe");
+            script.push_str(&format!(
+                "if (Test-Path -LiteralPath {}) {{ Copy-Item -LiteralPath {} -Destination {} -Force }}\n\
+                 Copy-Item -LiteralPath {} -Destination {} -Force\n\
+                 Remove-Item -LiteralPath {} -Recurse -Force -ErrorAction SilentlyContinue\n\
+                 Start-Process -FilePath {}{formatted_args}\n",
+                ps_quote(&executable.to_string_lossy()),
+                ps_quote(&executable.to_string_lossy()),
+                ps_quote(&backup.to_string_lossy()),
+                ps_quote(&new_bin.to_string_lossy()),
+                ps_quote(&executable.to_string_lossy()),
+                ps_quote(&staging.to_string_lossy()),
+                ps_quote(&executable.to_string_lossy()),
+            ));
+        }
+        _ => {
+            return Err(anyhow!("Linux update strategy cannot run on Windows."));
+        }
+    }
+
+    let script_path = staging.join("apply-update.ps1");
+    fs::write(&script_path, script)?;
+    std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("Could not start Windows update installer")?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+#[cfg(windows)]
+fn extract_zip_archive(zip_path: &Path, dest: &Path) -> Result<()> {
+    let file = File::open(zip_path).context("Could not open downloaded .zip archive")?;
+    let mut archive = zip::ZipArchive::new(file).context("Invalid .zip update archive")?;
+    fs::create_dir_all(dest)?;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx)?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            continue;
+        };
+        let out_path = dest.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = File::create(&out_path)?;
+            std::io::copy(&mut entry, &mut out_file)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 pub fn apply_distro_update(_prepared: DistroPrepared, _arguments: Vec<String>) -> Result<()> {
     Err(anyhow!(
         "Automatic installation uses the native updater on this platform."
@@ -709,7 +915,7 @@ fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn find_binary_named(root: &Path, name: &str) -> Option<PathBuf> {
     let entries = fs::read_dir(root).ok()?;
     for entry in entries.flatten() {
@@ -733,6 +939,8 @@ mod tests {
     #[test]
     fn update_config_is_valid() {
         CONFIG.validate().unwrap();
+        assert_eq!(CONFIG.repository, "NICKZZIN/NICKZZAP");
+        assert!(CONFIG.publisher_key.is_none());
         assert_eq!(CONFIG.current_version, env!("CARGO_PKG_VERSION"));
         assert_eq!(CONFIG.slug, "zapfast");
         assert!(CONFIG.macos.bundle_ids.contains(&"me.paolino.fastsapp"));
@@ -764,6 +972,16 @@ mod tests {
             },
         );
         assert_eq!(bin[0], "zapfast-v0.23.0-x86_64-unknown-linux-gnu.tar.gz");
+        let win_msi = distro_asset_candidates(
+            "v0.28.0",
+            &DistroStrategy::WindowsMsi {
+                install_dir: PathBuf::from(r"C:\Apps\ZapFast"),
+                executable: PathBuf::from(r"C:\Apps\ZapFast\zapfast.exe"),
+                arch: "x86_64",
+            },
+        );
+        assert_eq!(win_msi[0], "zapfast-v0.28.0-x86_64-pc-windows-msvc.msi");
+        assert_eq!(win_msi[1], "zapfast-v0.28.0-x86_64-pc-windows-msvc.zip");
     }
 
     #[test]

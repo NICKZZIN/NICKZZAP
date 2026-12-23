@@ -161,10 +161,10 @@ fn is_animated_image(bytes: &[u8], ext: &str) -> bool {
             return first.is_some() && second.is_some();
         }
     }
-    if ext == "webp" || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP") {
-        if let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)) {
-            return decoder.has_animation();
-        }
+    if (ext == "webp" || (bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"))
+        && let Ok(decoder) = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
+    {
+        return decoder.has_animation();
     }
     false
 }
@@ -302,9 +302,10 @@ pub fn make_with_pack(
     Ok(attach_metadata(&webp, pack_name, emojis, None))
 }
 
+type StickerMedia = (Vec<u8>, bool, Option<Vec<u8>>);
+
 /// Creates a static, animated, or video sticker according to `kind`.
 /// Returns `(webp_bytes, is_animated, optional_ogg_opus_audio)`.
-#[allow(clippy::too_many_arguments)]
 #[allow(clippy::too_many_arguments)]
 pub fn make_media(
     source: &Path,
@@ -318,7 +319,7 @@ pub fn make_media(
     high_quality: bool,
     pack_name: &str,
     emojis: &[String],
-) -> Result<(Vec<u8>, bool, Option<Vec<u8>>), String> {
+) -> Result<StickerMedia, String> {
     match kind {
         StickerSourceKind::Static => {
             let bytes = std::fs::read(source).map_err(|error| error.to_string())?;
@@ -711,7 +712,7 @@ fn decode_animated_image(bytes: &[u8]) -> Result<Vec<(image::RgbaImage, u32)>, S
         for frame in decoder.into_frames() {
             let frame = frame.map_err(|error| format!("Erro em quadro do GIF: {error}"))?;
             let (num, den) = frame.delay().numer_denom_ms();
-            let delay = if den == 0 { 100 } else { (num / den).max(20) };
+            let delay = num.checked_div(den).unwrap_or(100).max(20);
             frames.push((frame.into_buffer(), delay));
             elapsed += u64::from(delay);
             if elapsed >= MAX_ANIMATED_MS || frames.len() >= 180 {
@@ -791,7 +792,7 @@ fn encode_animated_frames(
     if smallest.len() > ANIMATED_PAYLOAD_BUDGET {
         return Err(format!(
             "Animated sticker is {} KB (WhatsApp's mobile limit is 500 KB).",
-            (smallest.len() + 1023) / 1024
+            smallest.len().div_ceil(1024)
         ));
     }
     Ok(smallest)
@@ -1035,7 +1036,7 @@ fn make_video_sticker(
         }
         return Err(format!(
             "Sticker is {} KB (limit is {} KB). Reduce duration slightly and try again.",
-            (smallest.len() + 1023) / 1024,
+            smallest.len().div_ceil(1024),
             payload_budget / 1024
         ));
     }
@@ -1224,7 +1225,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("temp");
         let mp4_path = dir.path().join("clip.mp4");
-        let status = std::process::Command::new("ffmpeg")
+        let status = crate::ffmpeg::command()
             .args([
                 "-y",
                 "-v",
@@ -1279,7 +1280,7 @@ mod tests {
         }
         let dir = tempfile::tempdir().expect("tempdir");
         let mp4_path = dir.path().join("clip_with_audio.mp4");
-        let status = std::process::Command::new("ffmpeg")
+        let status = crate::ffmpeg::command()
             .args([
                 "-y",
                 "-v",

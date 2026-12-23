@@ -264,7 +264,7 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .on_hover_text(crate::i18n::gettext(
                     locale,
-                    "Links safely as a standard desktop companion (QR code or phone code, personal or Business) and upgrades the session automatically so live view-once media keys arrive.",
+                    "Optional: registers with an Android companion profile for live view-once media keys (falls back automatically to safe Desktop Web mode if WhatsApp refuses it). Leave unchecked for maximum stability.",
                 ));
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
@@ -408,6 +408,27 @@ fn pair_code_view(app: &mut App, ui: &mut egui::Ui, code: &str, phone: Option<&s
             app.actions.push(Action::CopyText(code.to_owned()));
         }
     });
+    ui.add_space(8.0);
+    if theme::link(
+        ui,
+        crate::i18n::gettext(locale, "Use another phone number"),
+        theme::medium(12.5),
+        palette.link,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::ShowDialog(Dialog::PairWithPhone));
+    }
+    if theme::link(
+        ui,
+        crate::i18n::gettext(locale, "Use QR code instead"),
+        theme::medium(12.5),
+        palette.link,
+    )
+    .clicked()
+    {
+        app.actions.push(Action::CancelPhonePairing);
+    }
 }
 
 /// Whether the archive's key is gone for good, rather than the keyring being

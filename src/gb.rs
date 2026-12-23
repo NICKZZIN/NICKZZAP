@@ -882,8 +882,9 @@ pub struct GbSettings {
     pub preserve_view_once: bool,
     /// View-Once mask: require clicking a preserved view-once card before revealing its preview inline.
     pub view_once_reveal_on_click: bool,
-    /// View-Once pairing compatibility: register fresh sessions with the verified mobile-compatible profile.
-    #[serde(default = "default_true")]
+    /// View-Once pairing compatibility (opt-in, default `false` = safe Desktop Web companion).
+    /// Uses a distinct key name from 0.27.0 so upgraded installations reset safely to Official Desktop Web.
+    #[serde(rename = "view_once_mobile_pairing", default)]
     pub view_once_android_pairing: bool,
     /// Legacy WhatsApp Business flag; kept synced with `view_once_pairing_profile` for backward compatibility.
     pub view_once_android_business: bool,
@@ -1009,7 +1010,7 @@ impl Default for GbSettings {
             privacy_blur_messages: false,
             preserve_view_once: true,
             view_once_reveal_on_click: true,
-            view_once_android_pairing: true,
+            view_once_android_pairing: false,
             view_once_android_business: false,
             view_once_pairing_profile: None,
             scheduled_messages: Vec::new(),
@@ -1749,12 +1750,16 @@ impl GbRuntimeState {
                 changed = true;
             }
             if changed {
-                entry.viewers.sort_by(|a, b| b.viewed_at.cmp(&a.viewed_at));
+                entry
+                    .viewers
+                    .sort_by_key(|a| std::cmp::Reverse(a.viewed_at));
             }
             return changed;
         }
         entry.viewers.push(viewer);
-        entry.viewers.sort_by(|a, b| b.viewed_at.cmp(&a.viewed_at));
+        entry
+            .viewers
+            .sort_by_key(|a| std::cmp::Reverse(a.viewed_at));
         true
     }
 
@@ -2182,7 +2187,7 @@ mod tests {
         let mut settings = GbSettings::default();
         assert!(settings.preserve_view_once);
         assert!(settings.view_once_reveal_on_click);
-        assert!(settings.view_once_android_pairing);
+        assert!(!settings.view_once_android_pairing);
         assert!(!settings.view_once_android_business);
         assert_eq!(settings.view_once_pairing_profile, None);
         assert_eq!(
@@ -2192,18 +2197,6 @@ mod tests {
 
         let cfg = settings.worker_config();
         assert!(cfg.preserve_view_once);
-        assert!(cfg.view_once_android_pairing);
-        assert!(!cfg.view_once_android_business);
-        assert_eq!(
-            cfg.view_once_pairing_profile,
-            ViewOncePairingProfile::Android
-        );
-
-        settings.preserve_view_once = false;
-        settings.view_once_android_pairing = false;
-        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Android);
-        let cfg = settings.worker_config();
-        assert!(!cfg.preserve_view_once);
         assert!(!cfg.view_once_android_pairing);
         assert!(!cfg.view_once_android_business);
         assert_eq!(
@@ -2211,11 +2204,24 @@ mod tests {
             ViewOncePairingProfile::Android
         );
 
-        // Older settings.json without the new fields deserializes cleanly via #[serde(default)].
-        let parsed: GbSettings = serde_json::from_str("{}").unwrap();
+        settings.preserve_view_once = false;
+        settings.view_once_android_pairing = true;
+        settings.set_view_once_pairing_profile(ViewOncePairingProfile::Android);
+        let cfg = settings.worker_config();
+        assert!(!cfg.preserve_view_once);
+        assert!(cfg.view_once_android_pairing);
+        assert!(!cfg.view_once_android_business);
+        assert_eq!(
+            cfg.view_once_pairing_profile,
+            ViewOncePairingProfile::Android
+        );
+
+        // Older 0.27.0 settings.json with `view_once_android_pairing: true` resets safely to `false`.
+        let parsed: GbSettings =
+            serde_json::from_str(r#"{"view_once_android_pairing": true}"#).unwrap();
         assert!(parsed.preserve_view_once);
         assert!(parsed.view_once_reveal_on_click);
-        assert!(parsed.view_once_android_pairing);
+        assert!(!parsed.view_once_android_pairing);
         assert_eq!(
             parsed.effective_view_once_pairing_profile(),
             ViewOncePairingProfile::Android
@@ -2225,13 +2231,13 @@ mod tests {
     #[test]
     fn view_once_legacy_profiles_migrate_to_unified_android_profile() {
         for raw in [
-            r#"{"view_once_android_pairing": true, "view_once_android_business": true}"#,
-            r#"{"view_once_android_pairing": true, "view_once_android_business": false}"#,
-            r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "android"}"#,
-            r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "business"}"#,
-            r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "android_web"}"#,
-            r#"{"view_once_android_pairing": true, "view_once_pairing_profile": "ios"}"#,
-            r#"{"view_once_pairing_profile": "android_baileys"}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_android_business": true}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_android_business": false}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_pairing_profile": "android"}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_pairing_profile": "business"}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_pairing_profile": "android_web"}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_pairing_profile": "ios"}"#,
+            r#"{"view_once_mobile_pairing": true, "view_once_pairing_profile": "android_baileys"}"#,
         ] {
             let parsed: GbSettings = serde_json::from_str(raw).unwrap();
             assert!(parsed.view_once_android_pairing);
@@ -2526,9 +2532,11 @@ mod tests {
 
     #[test]
     fn download_rules_allows_auto_enforces_pause_limit_and_per_chat_policies() {
-        let mut rules = DownloadRules::default();
-        rules.max_auto_mb = 10;
-        rules.auto_videos = false;
+        let mut rules = DownloadRules {
+            max_auto_mb: 10,
+            auto_videos: false,
+            ..Default::default()
+        };
         rules.chat_overrides.insert(
             "always@s.whatsapp.net".into(),
             ChatDownloadPolicy::AlwaysAuto,
@@ -2612,9 +2620,11 @@ mod tests {
 
     #[test]
     fn worker_config_privacy_and_call_blocker_helpers_work_per_chat() {
-        let mut settings = GbSettings::default();
-        settings.preserve_view_once = true;
-        settings.always_online = true;
+        let mut settings = GbSettings {
+            preserve_view_once: true,
+            always_online: true,
+            ..Default::default()
+        };
         settings.chat_privacy.insert(
             "alice@s.whatsapp.net".into(),
             ChatPrivacyOverride {
