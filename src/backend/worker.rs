@@ -8342,6 +8342,9 @@ impl Worker {
                 if let Some(existing) = existing {
                     existed = true;
                     row.content.keep_local_paths(&existing.content);
+                    if row.edited {
+                        row.content.keep_attachment_details(&existing.content);
+                    }
                     keep_live_location_notice(&mut row.content, &existing);
                     // A repeated original must not undo a later edit, revoke,
                     // or already-preserved view-once media.
@@ -8350,7 +8353,9 @@ impl Worker {
                         || (existing.content.is_view_once_media()
                             && !row.content.is_view_once_media())
                     {
-                        row.content = existing.content.clone();
+                        let original =
+                            std::mem::replace(&mut row.content, existing.content.clone());
+                        row.content.keep_attachment_details(&original);
                         row.edited = existing.edited;
                         row.quoted = existing.quoted;
                         row.mentions = existing.mentions;
@@ -17085,7 +17090,7 @@ fn classify_base(base: &wa::Message) -> Option<Content> {
     if let Some(document) = base.document_message.as_option() {
         let file_name = non_empty(&document.file_name)
             .or_else(|| non_empty(&document.title))
-            .unwrap_or_else(|| "Document".to_owned());
+            .unwrap_or_else(|| Content::UNNAMED_DOCUMENT.to_owned());
         return Some(Content::Document {
             media: media(document.mimetype.as_ref(), document.file_length, None, None),
             file_name,
