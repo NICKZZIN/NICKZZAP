@@ -264,33 +264,11 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 )
                 .on_hover_text(crate::i18n::gettext(
                     locale,
-                    "Optional: registers with an Android companion profile for live view-once media keys (falls back automatically to safe Desktop Web mode if WhatsApp refuses it). Leave unchecked for maximum stability.",
+                    "Optional two-phase mode: pairs as standard Desktop Web first and upgrades the login session to Android companion 45s after sync stabilizes so live view-once media keys arrive. Leave unchecked for maximum account safety.",
                 ));
             if cb.changed() {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
-            }
-            if app.settings.gb.view_once_android_pairing {
-                ui.add_space(4.0);
-                let current = app.settings.gb.effective_view_once_pairing_profile();
-                egui::ComboBox::from_id_salt("login-view-once-profile")
-                    .selected_text(crate::i18n::gettext(locale, current.label()))
-                    .width(240.0)
-                    .show_ui(ui, |ui| {
-                        for profile in crate::gb::ViewOncePairingProfile::ALL {
-                            if ui
-                                .selectable_label(
-                                    current == profile,
-                                    crate::i18n::gettext(locale, profile.label()),
-                                )
-                                .on_hover_text(crate::i18n::gettext(locale, profile.hint()))
-                                .clicked()
-                            {
-                                app.settings.gb.set_view_once_pairing_profile(profile);
-                                app.actions.push(Action::GbSyncSettings);
-                            }
-                        }
-                    });
             }
         }
     }

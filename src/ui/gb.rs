@@ -8,7 +8,7 @@ use crate::app::App;
 use crate::emoji::EmojiStyle;
 use crate::gb::{
     AutoReplyRule, CallBlockAction, ChatMediaVisibility, ChatPrivacyOverride, QuickReply,
-    StatusKind, TRANSLATE_LANGS, VideoSendMode, ViewOncePairingProfile,
+    StatusKind, TRANSLATE_LANGS, VideoSendMode,
 };
 use crate::i18n::gettext;
 use crate::model::{Action, ChatKind, Dialog};
@@ -184,12 +184,11 @@ fn privacy_section(app: &App) -> Section {
         },
     );
 
-    let linked = app.is_linked();
     s.row(
         gettext(locale, "View-once compatible pairing (mobile mode)").into_owned(),
         gettext(
             locale,
-            "Optional: pairs new sessions with a Baileys Android/iOS companion profile for live view-once media keys (stepping automatically to Android Chrome and then safe Desktop Web if refused). Leave off for maximum account safety. Active sessions keep the identity they were linked with until unlinked.",
+            "Optional two-phase mode: pairs safely as Desktop Web first and switches login to Android companion only after initial sync stabilizes so live view-once media keys arrive (without unlinking). Leave off for maximum account safety.",
         )
         .into_owned(),
         move |ui, app| {
@@ -199,42 +198,6 @@ fn privacy_section(app: &App) -> Section {
                 |g| g.view_once_android_pairing,
                 |g, v| g.view_once_android_pairing = v,
             );
-            if app.settings.gb.view_once_android_pairing {
-                ui.add_space(6.0);
-                let current = app.settings.gb.effective_view_once_pairing_profile();
-                egui::ComboBox::from_id_salt("gb-view-once-profile")
-                    .selected_text(gettext(app.locale, current.label()))
-                    .width(210.0)
-                    .show_ui(ui, |ui| {
-                        for profile in ViewOncePairingProfile::ALL {
-                            if ui
-                                .selectable_label(
-                                    current == profile,
-                                    gettext(app.locale, profile.label()),
-                                )
-                                .on_hover_text(gettext(app.locale, profile.hint()))
-                                .clicked()
-                            {
-                                app.settings.gb.set_view_once_pairing_profile(profile);
-                                app.actions.push(Action::GbSyncSettings);
-                            }
-                        }
-                    });
-            }
-            if linked {
-                ui.add_space(6.0);
-                if theme::soft_button(
-                    ui,
-                    &palette,
-                    Some(Icon::Smartphone),
-                    &gettext(app.locale, "Unlink to re-pair…"),
-                    false,
-                )
-                .clicked()
-                {
-                    app.actions.push(Action::ShowDialog(Dialog::ConfirmUnlink));
-                }
-            }
         },
     );
 

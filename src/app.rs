@@ -3973,30 +3973,19 @@ impl App {
                 }
             }
             Event::Link(status) => self.handle_link(status, live),
-            Event::ViewOncePairingFallback { next_profile } => {
-                if let Some(next) = next_profile {
-                    self.settings.gb.view_once_android_pairing = true;
-                    self.settings.gb.set_view_once_pairing_profile(next);
-                } else {
-                    self.settings.gb.view_once_android_pairing = false;
-                }
+            Event::ViewOncePairingFallback => {
+                self.settings.gb.view_once_android_pairing = false;
                 self.mark_settings_dirty();
                 let cfg = self.settings.gb.worker_config_for(&self.account().id);
                 self.backend.send(Command::SetGbConfig(cfg));
                 if live {
-                    let msg = match next_profile {
-                        Some(_) => crate::i18n::gettext(
+                    self.toast_error(
+                        crate::i18n::gettext(
                             self.locale,
-                            "Android (Baileys) was refused on this account; switched automatically to Android (Chrome Hybrid). Scan the new code to finish linking.",
+                            "WhatsApp refused mobile View-Once mode on this account; switched automatically to safe Desktop Web mode.",
                         )
                         .into_owned(),
-                        None => crate::i18n::gettext(
-                            self.locale,
-                            "WhatsApp refused mobile View-Once pairing on this account; switched automatically to safe Desktop Web mode.",
-                        )
-                        .into_owned(),
-                    };
-                    self.toast_error(msg);
+                    );
                 }
             }
             Event::Me {
