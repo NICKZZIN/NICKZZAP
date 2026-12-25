@@ -914,25 +914,66 @@ const PAIRED_VIEW_ONCE_META_KEY: &str = "paired_view_once_android";
 /// rejection automatically switches back to safe Desktop Web mode.
 const FRESH_PAIR_FALLBACK_WINDOW: Duration = Duration::from_secs(30);
 
+/// Baileys / `@neoxr/baileys` companion `DeviceProps.version` (`10.15.7`).
+fn baileys_app_version() -> wa::device_props::AppVersion {
+    let mut proto = wa::device_props::AppVersion::default();
+    proto.primary = Some(10);
+    proto.secondary = Some(15);
+    proto.tertiary = Some(7);
+    proto
+}
+
 /// Device properties sent during registration/pairing (`DeviceProps` is only
 /// transmitted while unlinked).
 ///
-/// By default (`android_pairing == false`), announces a genuine desktop
-/// companion (`DESKTOP`, `os = device_name()`, `app_version()`). When the
-/// optional View-Once pairing mode is explicitly enabled, registers from the
-/// start as `ANDROID_PHONE` and keeps that identity immutable for the entire
-/// lifetime of the linked session.
-fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
-    if !android_pairing {
+/// By default (`profile == None`), announces a genuine desktop companion
+/// (`DESKTOP`, `os = device_name()`, `app_version()`). When View-Once pairing
+/// mode is enabled, selects the exact `DeviceProps` shape for the chosen
+/// [`crate::gb::ViewOncePairingProfile`] and keeps that identity immutable for
+/// the entire lifetime of the linked session.
+fn device_props_override(
+    profile: Option<crate::gb::ViewOncePairingProfile>,
+) -> DevicePropsOverride {
+    use crate::gb::ViewOncePairingProfile as Profile;
+    use whatsapp_rust::wacore::store::device::default_history_sync_config;
+
+    let Some(profile) = profile else {
         return DevicePropsOverride::new()
             .with_os(device_name())
             .with_version(app_version())
             .with_platform_type(wa::device_props::PlatformType::DESKTOP);
+    };
+
+    match profile {
+        Profile::AndroidBaileys => {
+            let mut history = default_history_sync_config();
+            history.storage_quota_mb = Some(10240);
+            history.support_call_log_history = Some(false);
+            history.support_group_history = Some(false);
+            history.support_manus_history = None;
+            history.support_hatch_history = None;
+            DevicePropsOverride::new()
+                .with_os("13")
+                .with_version(baileys_app_version())
+                .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
+                .with_require_full_sync(true)
+                .with_history_sync_config(history)
+        }
+        Profile::AndroidWeb | Profile::Ios => {
+            let mut history = default_history_sync_config();
+            history.storage_quota_mb = Some(10240);
+            DevicePropsOverride::new()
+                .with_os("Mac OS")
+                .with_version(baileys_app_version())
+                .with_platform_type(wa::device_props::PlatformType::CHROME)
+                .with_require_full_sync(true)
+                .with_history_sync_config(history)
+        }
+        Profile::Business => DevicePropsOverride::new()
+            .with_os("Android")
+            .with_version(app_version())
+            .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE),
     }
-    DevicePropsOverride::new()
-        .with_os("Android")
-        .with_version(app_version())
-        .with_platform_type(wa::device_props::PlatformType::ANDROID_PHONE)
 }
 
 /// Selects the immutable `ClientProfile` for a session.
@@ -941,24 +982,53 @@ fn device_props_override(android_pairing: bool) -> DevicePropsOverride {
 /// companion to `ANDROID` triggers WhatsApp's anti-hijack mass-unlink of all
 /// devices on the account. Standard mode returns `None` (`ClientProfile::web()`).
 fn client_profile_for_session(
-    android_pairing: bool,
+    profile: Option<crate::gb::ViewOncePairingProfile>,
 ) -> Option<whatsapp_rust::wacore::client_profile::ClientProfile> {
+    use crate::gb::ViewOncePairingProfile as Profile;
     use whatsapp_rust::wacore::client_profile::ClientProfile;
 
-    if !android_pairing {
-        return None;
-    }
+    let profile = profile?;
     let mut out = ClientProfile::web();
-    out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
-    out.include_web_info = true;
-    out.passive_login = false;
+    match profile {
+        Profile::AndroidBaileys => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+            out.os_version = "0.1".to_owned();
+            out.include_web_info = false;
+            out.passive_login = true;
+        }
+        Profile::AndroidWeb => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::ANDROID;
+            out.include_web_info = true;
+            out.passive_login = true;
+        }
+        Profile::Ios => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::IOS;
+            out.include_web_info = true;
+            out.passive_login = true;
+        }
+        Profile::Business => {
+            out.user_agent_platform = wa::client_payload::user_agent::Platform::SMB_ANDROID;
+            out.include_web_info = true;
+            out.passive_login = false;
+        }
+    }
     Some(out)
 }
 
-/// Builds the QR payload displayed on the login screen, keeping the native
-/// camera deep-link prefix and genuine companion client type `,1`.
-fn format_pairing_qr(code: &str) -> String {
-    format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{code}")
+/// Builds the QR payload displayed on the login screen.
+/// Keeps the native camera deep-link prefix and rewrites the trailing `,1`
+/// companion client type to `,9` (`OTHER_WEB_CLIENT`) when the `AndroidBaileys`
+/// profile is active, matching Baileys `Browsers.android('13')`.
+fn format_pairing_qr(code: &str, profile: Option<crate::gb::ViewOncePairingProfile>) -> String {
+    let rewritten = if profile == Some(crate::gb::ViewOncePairingProfile::AndroidBaileys)
+        && code.matches(',').count() >= 4
+        && let Some(prefix) = code.strip_suffix(",1")
+    {
+        format!("{prefix},9")
+    } else {
+        code.to_owned()
+    };
+    format!("{NATIVE_CAMERA_DEEP_LINK_PREFIX}{rewritten}")
 }
 
 /// Privacy-safe allowlist for the primary platform tag reported in `pair-success`
@@ -1270,7 +1340,7 @@ pub async fn run(
         client: None,
         handle: None,
         pairing_raw_lease: None,
-        view_once_login_active: false,
+        active_view_once_profile: None,
         fresh_pair_pending: false,
         fresh_pair_connected_at: None,
         status_publish_task: None,
@@ -2142,8 +2212,8 @@ struct Worker {
     /// Raw-node forwarding lease held only while an unlinked session is pairing,
     /// dropped on first `Event::Connected` and in `stop_bot()` for zero runtime overhead.
     pairing_raw_lease: Option<whatsapp_rust::RawNodeLease>,
-    /// True while the active `Client` was started with the opt-in Android View-Once profile.
-    view_once_login_active: bool,
+    /// The immutable View-Once profile active for the running `Client`, if any.
+    active_view_once_profile: Option<crate::gb::ViewOncePairingProfile>,
     /// True between `PairSuccess` and the first `Connected` (or terminal logout),
     /// allowing a conflict-free registration-socket `516` to reconnect once.
     fresh_pair_pending: bool,
@@ -3984,9 +4054,13 @@ impl Worker {
             None => builder
                 .with_transport_factory(crate::transport::HappyEyeballsTransportFactory::new()),
         };
+        let requested_profile = self
+            .gb
+            .view_once_android_pairing
+            .then_some(self.gb.view_once_pairing_profile);
         let bot = builder
             // WhatsApp reads the linked-device name, version, and icon at pairing.
-            .with_device_props(device_props_override(self.gb.view_once_android_pairing))
+            .with_device_props(device_props_override(requested_profile))
             .with_event_handler(UiEvents {
                 sender,
                 generation: self.privacy_generation,
@@ -4001,27 +4075,34 @@ impl Worker {
                 let unlinked = store_unlinked && self.me_pn.is_none() && self.me_lid.is_none();
                 // An already-linked session ALWAYS keeps the exact profile it
                 // paired with so we never flip platforms on an active account.
-                let use_android_profile = if store_unlinked {
-                    self.gb.view_once_android_pairing
+                let session_profile = if store_unlinked {
+                    requested_profile
                 } else {
                     self.archive
                         .meta(PAIRED_VIEW_ONCE_META_KEY)
                         .ok()
                         .flatten()
                         .as_deref()
-                        == Some("1")
+                        .and_then(crate::gb::ViewOncePairingProfile::from_meta)
                 };
-                if let Some(profile) = client_profile_for_session(use_android_profile) {
+                if let Some(profile) = client_profile_for_session(session_profile)
+                    && let Some(selected) = session_profile
+                {
                     log::info!(
                         "applying immutable client profile for view-once compatibility (profile={}, web_info={}, passive_login={})",
-                        self.gb.view_once_pairing_profile.log_name(),
+                        selected.log_name(),
                         profile.include_web_info,
                         profile.passive_login
                     );
                     client.set_client_profile(profile).await;
-                    self.view_once_login_active = true;
+                    self.active_view_once_profile = Some(selected);
                 } else {
-                    self.view_once_login_active = false;
+                    client
+                        .set_client_profile(
+                            whatsapp_rust::wacore::client_profile::ClientProfile::web(),
+                        )
+                        .await;
+                    self.active_view_once_profile = None;
                 }
                 self.sync_call_intercept_rules();
                 self.call_interceptor = Some(client.add_stanza_interceptor(Arc::new(
@@ -4439,7 +4520,7 @@ impl Worker {
     async fn stop_bot(&mut self) {
         self.blocklist.invalidate();
         self.pairing_raw_lease = None;
-        self.view_once_login_active = false;
+        self.active_view_once_profile = None;
         if let Some(task) = self.status_publish_task.take() {
             task.abort();
         }
@@ -5418,7 +5499,12 @@ impl Worker {
             }
             E::PairingQrCode(qr) => {
                 // The prefix lets the phone camera open WhatsApp at Linked devices.
-                self.qr = Some(format_pairing_qr(&qr.code));
+                let qr_profile = self.active_view_once_profile.or_else(|| {
+                    self.gb
+                        .view_once_android_pairing
+                        .then_some(self.gb.view_once_pairing_profile)
+                });
+                self.qr = Some(format_pairing_qr(&qr.code, qr_profile));
                 let status = self.unlinked();
                 self.set_status(status);
             }
@@ -5468,11 +5554,8 @@ impl Worker {
                 self.pairing_phone = None;
                 let _ = self.archive.set_meta(
                     PAIRED_VIEW_ONCE_META_KEY,
-                    if self.view_once_login_active {
-                        "1"
-                    } else {
-                        "0"
-                    },
+                    self.active_view_once_profile
+                        .map_or("web", |p| p.log_name()),
                 );
                 self.fresh_pair_pending = true;
                 self.fresh_pair_connected_at = None;
@@ -5680,28 +5763,43 @@ impl Worker {
                     return;
                 }
                 // If an opt-in mobile View-Once pairing is immediately revoked
-                // with 401 right after pairing, fall back automatically to safe
-                // Official Desktop Web mode so the next QR/code succeeds cleanly.
-                let was_view_once = self.view_once_login_active
-                    || self
-                        .archive
+                // with 401 right after pairing, step once from AndroidBaileys to
+                // AndroidWeb before falling back to safe Official Desktop Web mode.
+                let failed_profile = self.active_view_once_profile.or_else(|| {
+                    self.archive
                         .meta(PAIRED_VIEW_ONCE_META_KEY)
                         .ok()
                         .flatten()
                         .as_deref()
-                        == Some("1");
-                if was_view_once
+                        .and_then(crate::gb::ViewOncePairingProfile::from_meta)
+                });
+                if let Some(failed) = failed_profile
                     && code == "401"
                     && (self.fresh_pair_pending
                         || self
                             .fresh_pair_connected_at
                             .is_some_and(|at| at.elapsed() < FRESH_PAIR_FALLBACK_WINDOW))
                 {
-                    log::warn!(
-                        "link: mobile view-once pairing rejected with 401; switching automatically to safe Desktop Web mode"
-                    );
-                    self.gb.view_once_android_pairing = false;
-                    self.emit(Event::ViewOncePairingFallback);
+                    if failed == crate::gb::ViewOncePairingProfile::AndroidBaileys {
+                        let next = crate::gb::ViewOncePairingProfile::AndroidWeb;
+                        log::warn!(
+                            "link: mobile view-once profile {} rejected with 401; stepping automatically to {}",
+                            failed.log_name(),
+                            next.log_name()
+                        );
+                        self.gb.view_once_android_pairing = true;
+                        self.gb.view_once_pairing_profile = next;
+                        self.emit(Event::ViewOncePairingFallback {
+                            next_profile: Some(next),
+                        });
+                    } else {
+                        log::warn!(
+                            "link: mobile view-once profile {} rejected with 401; switching automatically to safe Desktop Web mode",
+                            failed.log_name()
+                        );
+                        self.gb.view_once_android_pairing = false;
+                        self.emit(Event::ViewOncePairingFallback { next_profile: None });
+                    }
                 }
                 self.fresh_pair_pending = false;
                 self.fresh_pair_connected_at = None;
@@ -10559,6 +10657,7 @@ impl Worker {
                     .map(|(chat, _)| chat.clone())
                     .collect();
                 let prev_android_pairing = self.gb.view_once_android_pairing;
+                let prev_pairing_profile = self.gb.view_once_pairing_profile;
                 let prev_dnd = self.gb.dnd_mode;
                 let prev_always_online = self.gb.effective_always_online();
                 self.gb = cfg;
@@ -10572,13 +10671,16 @@ impl Worker {
                 {
                     self.upgrade_archived_view_once();
                 }
+                let pairing_changed = prev_android_pairing != self.gb.view_once_android_pairing
+                    || (self.gb.view_once_android_pairing
+                        && prev_pairing_profile != self.gb.view_once_pairing_profile);
                 if !prev_dnd && self.gb.dnd_mode {
                     self.stop_bot().await;
                     self.set_status(LinkStatus::PausedDnd);
                 } else if prev_dnd && !self.gb.dnd_mode {
                     self.start_bot().await;
                 } else if !self.gb.dnd_mode
-                    && prev_android_pairing != self.gb.view_once_android_pairing
+                    && pairing_changed
                     && self.handle.is_some()
                     && self.me_pn.is_none()
                     && self.me_lid.is_none()
@@ -11142,11 +11244,22 @@ impl Worker {
                 self.pair_code = None;
                 let status = self.unlinked();
                 self.set_status(status);
+                let (platform_id, display_os) = match self.active_view_once_profile {
+                    Some(crate::gb::ViewOncePairingProfile::AndroidBaileys) => (
+                        Some(
+                            whatsapp_rust::wacore::companion_reg::CompanionWebClientType::OtherWebClient,
+                        ),
+                        Some("Android".to_owned()),
+                    ),
+                    _ => (None, None),
+                };
                 let commands = self.commands.clone();
                 tokio::spawn(async move {
                     let result = client
                         .pair_with_code(PairCodeOptions {
                             phone_number: phone,
+                            platform_id,
+                            display_os,
                             ..Default::default()
                         })
                         .await
@@ -22757,7 +22870,7 @@ mod tests {
         use whatsapp_rust::wacore::store::{Device, device::default_history_sync_config};
 
         // 1. Default safe mode (`android_pairing = false`): Official Desktop Web.
-        let web_props = device_props_override(false);
+        let web_props = device_props_override(None);
         assert_eq!(web_props.os.as_deref(), Some(device_name().as_str()));
         assert_eq!(
             web_props.platform_type,
@@ -22766,7 +22879,7 @@ mod tests {
         assert_eq!(web_props.version, Some(app_version()));
         assert_eq!(web_props.require_full_sync, None);
         assert!(web_props.history_sync_config.is_none());
-        assert!(client_profile_for_session(false).is_none());
+        assert!(client_profile_for_session(None).is_none());
 
         let mut web_device = Device::new();
         web_device.set_device_props(web_props);
@@ -22799,21 +22912,41 @@ mod tests {
             Some(&default_history_sync_config())
         );
 
-        // 2. Opt-in View-Once mode (`android_pairing = true`): immutable Android companion.
-        let mobile_props = device_props_override(true);
-        assert_eq!(mobile_props.os.as_deref(), Some("Android"));
+        // 2. Opt-in View-Once mode: authentic Baileys Android 13 & Android Chrome shapes.
+        use crate::gb::ViewOncePairingProfile as Profile;
+        let baileys_props = device_props_override(Some(Profile::AndroidBaileys));
+        assert_eq!(baileys_props.os.as_deref(), Some("13"));
+        assert_eq!(baileys_props.version, Some(baileys_app_version()));
         assert_eq!(
-            mobile_props.platform_type,
+            baileys_props.platform_type,
             Some(wa::device_props::PlatformType::ANDROID_PHONE)
         );
-        let mobile_cp = client_profile_for_session(true).expect("opt-in mobile profile");
+        assert_eq!(baileys_props.require_full_sync, Some(true));
+        let baileys_cp =
+            client_profile_for_session(Some(Profile::AndroidBaileys)).expect("baileys profile");
         assert_eq!(
-            mobile_cp.user_agent_platform,
+            baileys_cp.user_agent_platform,
             wa::client_payload::user_agent::Platform::ANDROID
         );
-        assert!(mobile_cp.include_web_info);
-        assert!(!mobile_cp.passive_login);
-        assert!(mobile_cp.phone_id.is_none());
+        assert_eq!(baileys_cp.os_version, "0.1");
+        assert!(!baileys_cp.include_web_info);
+        assert!(baileys_cp.passive_login);
+        assert!(baileys_cp.phone_id.is_none());
+
+        let android_web_props = device_props_override(Some(Profile::AndroidWeb));
+        assert_eq!(android_web_props.os.as_deref(), Some("Mac OS"));
+        assert_eq!(
+            android_web_props.platform_type,
+            Some(wa::device_props::PlatformType::CHROME)
+        );
+        let android_web_cp =
+            client_profile_for_session(Some(Profile::AndroidWeb)).expect("android_web profile");
+        assert_eq!(
+            android_web_cp.user_agent_platform,
+            wa::client_payload::user_agent::Platform::ANDROID
+        );
+        assert!(android_web_cp.include_web_info);
+        assert!(android_web_cp.passive_login);
     }
 
     #[test]
@@ -22850,21 +22983,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn view_once_qr_preserves_genuine_client_type_one() {
+    async fn view_once_qr_rewrites_trailing_client_type_for_android_baileys_only() {
+        use crate::gb::ViewOncePairingProfile as Profile;
         let simple_qr = "ref,noise,identity,adv,1";
         let comma_ref_qr = "2@partA,partB,noise,identity,adv,1";
 
         assert_eq!(
-            format_pairing_qr(simple_qr),
+            format_pairing_qr(simple_qr, None),
             "https://wa.me/settings/linked_devices#ref,noise,identity,adv,1"
         );
         assert_eq!(
-            format_pairing_qr(comma_ref_qr),
+            format_pairing_qr(comma_ref_qr, Some(Profile::AndroidWeb)),
             "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1"
+        );
+        assert_eq!(
+            format_pairing_qr(comma_ref_qr, Some(Profile::AndroidBaileys)),
+            "https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,9"
         );
 
         let (mut worker, _events, _inbox, _wa) = super::receipt_tests::worker();
         worker.gb.view_once_android_pairing = true;
+        worker.gb.view_once_pairing_profile = Profile::AndroidBaileys;
         let qr = wa_events::PairingQrCode::builder()
             .code(comma_ref_qr.into())
             .timeout(std::time::Duration::from_secs(20))
@@ -22874,7 +23013,7 @@ mod tests {
             .await;
         assert_eq!(
             worker.qr.as_deref(),
-            Some("https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,1")
+            Some("https://wa.me/settings/linked_devices#2@partA,partB,noise,identity,adv,9")
         );
     }
 
@@ -25841,7 +25980,7 @@ mod receipt_tests {
             client: None,
             handle: None,
             pairing_raw_lease: None,
-            view_once_login_active: false,
+            active_view_once_profile: None,
             fresh_pair_pending: false,
             fresh_pair_connected_at: None,
             status_publish_task: None,

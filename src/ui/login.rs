@@ -270,6 +270,28 @@ fn body(app: &mut App, ui: &mut egui::Ui) {
                 app.settings.gb.view_once_android_pairing = android_pairing;
                 app.actions.push(Action::GbSyncSettings);
             }
+            if app.settings.gb.view_once_android_pairing {
+                ui.add_space(4.0);
+                let current = app.settings.gb.effective_view_once_pairing_profile();
+                egui::ComboBox::from_id_salt("login-view-once-profile")
+                    .selected_text(crate::i18n::gettext(locale, current.label()))
+                    .width(240.0)
+                    .show_ui(ui, |ui| {
+                        for profile in crate::gb::ViewOncePairingProfile::ALL {
+                            if ui
+                                .selectable_label(
+                                    current == profile,
+                                    crate::i18n::gettext(locale, profile.label()),
+                                )
+                                .on_hover_text(crate::i18n::gettext(locale, profile.hint()))
+                                .clicked()
+                            {
+                                app.settings.gb.set_view_once_pairing_profile(profile);
+                                app.actions.push(Action::GbSyncSettings);
+                            }
+                        }
+                    });
+            }
         }
     }
     super::accounts::login_choices(app, ui);

@@ -1487,8 +1487,10 @@ pub enum Event {
     },
     Link(LinkStatus),
     /// WhatsApp rejected an opt-in mobile View-Once pairing with 401; worker
-    /// switched back to safe Desktop Web mode automatically.
-    ViewOncePairingFallback,
+    /// either stepped to `Some(next_profile)` or fell back to safe Desktop Web (`None`).
+    ViewOncePairingFallback {
+        next_profile: Option<crate::gb::ViewOncePairingProfile>,
+    },
     /// Linked account identity.
     Me {
         id: String,
